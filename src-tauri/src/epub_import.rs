@@ -3102,6 +3102,166 @@ pub async fn epub_drive_download(
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// Only release assets of the curated public-domain starter catalog may be downloaded.
+const STARTER_BOOKS_URL_PREFIX: &str =
+    "https://github.com/lambdawesta/setsuna-starter-books/releases/download/";
+const STARTER_BOOK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const STARTER_DOWNLOADS_DIR: &str = "starter-downloads";
+
+/// Validates a starter-book release URL and returns its EPUB file name.
+fn starter_book_file_name(url: &str) -> Result<String, String> {
+    let unsupported = || "Unsupported starter book URL".to_string();
+    let rest = url.strip_prefix(STARTER_BOOKS_URL_PREFIX).ok_or_else(unsupported)?;
+    let mut parts = rest.split('/');
+    let (Some(tag), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(unsupported());
+    };
+    let tag_ok = !tag.is_empty()
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let stem = name.strip_suffix(".epub").unwrap_or("");
+    let stem_ok = !stem.is_empty()
+        && stem.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !tag_ok || !stem_ok {
+        return Err(unsupported());
+    }
+    Ok(name.to_string())
+}
+
+fn starter_downloads_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(epub_books_dir(app)?.join(STARTER_DOWNLOADS_DIR))
+}
+
+/// Drops leftovers (interrupted downloads, files never imported) older than an hour.
+fn sweep_stale_starter_downloads(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let cutoff = std::time::Duration::from_secs(60 * 60);
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|age| age > cutoff)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Downloads a starter-catalog EPUB into a staging folder and returns its path.
+/// The frontend imports it like any picked file, then calls `epub_starter_discard`.
+#[tauri::command]
+pub async fn epub_starter_download(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    let dir = starter_downloads_dir(&app)?;
+    let dest = download_starter_book(&dir, &url).await?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+async fn download_starter_book(dir: &Path, url: &str) -> Result<PathBuf, String> {
+    use tokio::io::AsyncWriteExt;
+    let file_name = starter_book_file_name(url)?;
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("Failed to create starter downloads folder: {}", e))?;
+    sweep_stale_starter_downloads(dir);
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dest = dir.join(&file_name);
+    let tmp = dir.join(format!("{}.{}.part", file_name, nonce));
+
+    let client = epub_drive_http_client()?;
+    let mut res = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Book download failed: {}", e.without_url()))?;
+    if !res.status().is_success() {
+        return Err(format!("Book download HTTP {}", res.status()));
+    }
+    if res.content_length().is_some_and(|len| len > STARTER_BOOK_MAX_BYTES) {
+        return Err("Book file is too large".to_string());
+    }
+
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| format!("Failed to create temp book file: {}", e))?;
+    let mut total = 0u64;
+    let mut head = [0u8; 2];
+    loop {
+        let chunk = match res.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("Book download stream error: {}", e.without_url()));
+            }
+        };
+        if total < 2 {
+            for (i, byte) in chunk.iter().take(2 - total as usize).enumerate() {
+                head[total as usize + i] = *byte;
+            }
+        }
+        total += chunk.len() as u64;
+        let write_result = if total > STARTER_BOOK_MAX_BYTES {
+            Err("Book file is too large".to_string())
+        } else {
+            file.write_all(&chunk).await.map_err(|e| format!("Failed to write book file: {}", e))
+        };
+        if let Err(err) = write_result {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+    }
+    let finalize = async {
+        if total < 2 || &head != b"PK" {
+            return Err("Downloaded file is not a valid EPUB".to_string());
+        }
+        file.sync_all().await.map_err(|e| e.to_string())?;
+        drop(file);
+        if dest.exists() {
+            let _ = tokio::fs::remove_file(&dest).await;
+        }
+        tokio::fs::rename(&tmp, &dest)
+            .await
+            .map_err(|e| format!("Failed to finalize downloaded book: {}", e))
+    };
+    if let Err(err) = finalize.await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(dest)
+}
+
+/// Removes a staged starter download once it has been copied into the library.
+#[tauri::command]
+pub async fn epub_starter_discard(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let dir = starter_downloads_dir(&app)?;
+    discard_starter_download(&dir, Path::new(&path));
+    Ok(())
+}
+
+/// Deletes a staged book and the cover sidecar `epub_open` caches next to it,
+/// but only when the file really lives in the staging folder.
+fn discard_starter_download(dir: &Path, target: &Path) {
+    let inside = match (std::fs::canonicalize(dir), std::fs::canonicalize(target)) {
+        (Ok(dir), Ok(target)) => target.parent() == Some(dir.as_path()),
+        _ => false,
+    };
+    if !inside {
+        return;
+    }
+    let _ = std::fs::remove_file(target);
+    let mut cover = target.as_os_str().to_owned();
+    cover.push(".cover.jpg");
+    let _ = std::fs::remove_file(PathBuf::from(cover));
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EpubFolderEntry {
@@ -3422,6 +3582,50 @@ mod tests {
     use std::io::Write;
     use zip::write::FileOptions;
     use zip::ZipWriter;
+
+    #[test]
+    fn starter_book_urls_are_restricted_to_the_catalog_release() {
+        let base = STARTER_BOOKS_URL_PREFIX;
+        assert_eq!(
+            starter_book_file_name(&format!("{base}v1/time-machine.epub")).unwrap(),
+            "time-machine.epub"
+        );
+        for bad in [
+            "https://github.com/other/repo/releases/download/v1/time-machine.epub".to_string(),
+            format!("{base}v1/time-machine.exe"),
+            format!("{base}v1/../secrets.epub"),
+            format!("{base}v1/sub/time-machine.epub"),
+            format!("{base}v1/Time Machine.epub"),
+            format!("{base}/time-machine.epub"),
+            format!("{base}v1/.epub"),
+        ] {
+            assert!(starter_book_file_name(&bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    /// Hits the real GitHub release: `cargo test -- --ignored starter_book_downloads`.
+    #[test]
+    #[ignore = "network"]
+    fn starter_book_downloads_and_opens_from_the_release() {
+        let dir = std::env::temp_dir().join(format!("setsuna-starter-test-{}", std::process::id()));
+        let url = format!("{STARTER_BOOKS_URL_PREFIX}v1/time-machine.epub");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dest = runtime.block_on(download_starter_book(&dir, &url)).unwrap();
+        assert_eq!(dest, dir.join("time-machine.epub"));
+        let meta = epub_open_impl(dest.to_string_lossy().to_string()).unwrap();
+        assert_eq!(meta.title, "The Time Machine");
+        let missing = format!("{STARTER_BOOKS_URL_PREFIX}v1/no-such-book.epub");
+        assert!(runtime.block_on(download_starter_book(&dir, &missing)).is_err());
+        let outside = std::env::temp_dir().join(format!("setsuna-starter-outside-{}.epub", std::process::id()));
+        std::fs::write(&outside, b"PK").unwrap();
+        discard_starter_download(&dir, &outside);
+        assert!(outside.exists(), "files outside the staging folder are never deleted");
+        let _ = std::fs::remove_file(&outside);
+        discard_starter_download(&dir, &dest);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(leftovers.is_empty(), "staging folder should be empty: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

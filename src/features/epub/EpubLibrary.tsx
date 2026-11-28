@@ -38,6 +38,7 @@ import { compactCoverDataUrl } from "./epubCoverCache";
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from "../../utils/mobileBack";
 
 import type { EpubSyncStatus } from "./useEpubSync";
+import StarterBooksModal from "./StarterBooksModal";
 
 const UNKNOWN_AUTHOR_KEY = "__unknown__";
 
@@ -67,6 +68,8 @@ interface EpubLibraryProps {
     onUpdateMangaMeta?: (tabId: number, meta: MangaMeta) => void;
     onConvertMangaToCbz?: (tabId: number) => Promise<MangaExportResult | null>;
     onOpenCloudSettings?: () => void;
+    /** Imports a downloaded free starter book; enables the "Free books" catalog. */
+    onImportStarterBook?: (path: string) => Promise<number | null>;
 }
 
 function formatCompactChars(count: number): string {
@@ -97,9 +100,35 @@ export default function EpubLibrary({
     onUpdateMangaMeta,
     onConvertMangaToCbz,
     onOpenCloudSettings,
+    onImportStarterBook,
 }: EpubLibraryProps) {
     const t = getTranslator(language);
     const isEn = language === "en";
+
+    // Free starter books catalog: open the picked book once its tab reaches `books`.
+    const [starterOpen, setStarterOpen] = useState(false);
+    const [starterOpenId, setStarterOpenId] = useState<number | null>(null);
+    const starterLabel = isEn ? "Free books" : "Бесплатные книги";
+    useEffect(() => {
+        if (starterOpenId === null) return;
+        const target = books.find((b) => b.id === starterOpenId);
+        if (!target?.epub?.path || target.epub.cloudOnly || target.archived) return;
+        setStarterOpenId(null);
+        onSelectBook(starterOpenId);
+    }, [books, starterOpenId, onSelectBook]);
+    const starterModal = starterOpen && onImportStarterBook ? (
+        <StarterBooksModal
+            books={books}
+            language={language}
+            isMobile={isMobile}
+            onImportBook={onImportStarterBook}
+            onOpenBook={(tabId) => {
+                setStarterOpen(false);
+                setStarterOpenId(tabId);
+            }}
+            onClose={() => setStarterOpen(false)}
+        />
+    ) : null;
 
     const [prefs, setPrefs] = useState<EpubLibraryPrefs>(() => loadLibraryPrefs());
     const [query, setQuery] = useState("");
@@ -841,7 +870,13 @@ export default function EpubLibrary({
                         <button type="button" className="m-pill-button primary" onClick={onOpenFile}>
                             {t("epub.openFile")}
                         </button>
+                        {onImportStarterBook && (
+                            <button type="button" className="m-pill-button" onClick={() => setStarterOpen(true)}>
+                                {starterLabel}
+                            </button>
+                        )}
                     </div>
+                    {starterModal}
                 </div>
             );
         }
@@ -854,12 +889,23 @@ export default function EpubLibrary({
                 <button type="button" className="btn-primary" onClick={onOpenFile} style={{ marginTop: 8 }}>
                     <IconImport /> {t("epub.openFile")}
                 </button>
+                {onImportStarterBook && (
+                    <button
+                        type="button"
+                        className="epub-glass-btn epub-starter-empty-btn"
+                        onClick={() => setStarterOpen(true)}
+                    >
+                        {starterLabel}
+                    </button>
+                )}
+                {starterModal}
             </div>
         );
     }
 
     return (
         <div className={`epub-library${isMobile ? " is-mobile" : ""}`} onClick={() => { if (displayOpen) setDisplayOpen(false); }}>
+            {starterModal}
             <div className="epub-library-head">
                 <div className="epub-library-title-group">
                     <h2 className="epub-library-title">{t("epub.library")}</h2>
@@ -1092,6 +1138,16 @@ export default function EpubLibrary({
                             title={t("epub.importFolderHint")}
                         >
                             {t("epub.importFolder")}
+                        </button>
+                    )}
+                    {onImportStarterBook && (
+                        <button
+                            type="button"
+                            data-coach="lib-starter"
+                            className="epub-glass-btn epub-lib-action-btn"
+                            onClick={() => setStarterOpen(true)}
+                        >
+                            {starterLabel}
                         </button>
                     )}
                     <button
