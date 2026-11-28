@@ -4927,6 +4927,7 @@ export default function App() {
                         onSyncNow={() => void epubSync.syncNow({ forcePush: true })}
                         onConvertMangaToCbz={!isMobileLayout ? handleConvertMangaToCbz : undefined}
                         onOpenCloudSettings={() => isMobileLayout ? openMobileSettingsPanel('drive') : openSettingsPanel("cloud-drive")}
+                        onImportStarterBook={(path) => importEpubPath(path)}
                     />
                 )) : resolvedWorkspace === "player" ? (
                     <PlayerWorkspace

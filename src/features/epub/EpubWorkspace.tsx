@@ -92,6 +92,7 @@ interface EpubWorkspaceProps {
     onSyncNow?: () => void;
     onConvertMangaToCbz?: (tabId: number) => Promise<MangaExportResult | null>;
     onOpenCloudSettings?: () => void;
+    onImportStarterBook?: (path: string) => Promise<number | null>;
 }
 
 export default function EpubWorkspace({
@@ -136,6 +137,7 @@ export default function EpubWorkspace({
     onSyncNow,
     onConvertMangaToCbz,
     onOpenCloudSettings,
+    onImportStarterBook,
 }: EpubWorkspaceProps) {
     const language = settings.appLanguage || "ru";
     const isEn = language === "en";
@@ -963,6 +965,7 @@ export default function EpubWorkspace({
                     onUpdateMangaMeta={onUpdateMangaMeta ? handleWorkspaceUpdateMangaMeta : undefined}
                     onConvertMangaToCbz={onConvertMangaToCbz ? handleWorkspaceConvertToCbz : undefined}
                     onOpenCloudSettings={onOpenCloudSettings}
+                    onImportStarterBook={onImportStarterBook}
                 />
             )}
             {escMenuElement}

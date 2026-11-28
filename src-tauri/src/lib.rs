@@ -1279,6 +1279,8 @@ pub fn run() {
             epub_import::epub_cover,
             epub_import::epub_drive_upload,
             epub_import::epub_drive_download,
+            epub_import::epub_starter_download,
+            epub_import::epub_starter_discard,
             epub_import::epub_scan_folder,
             epub_audio::epub_audio_allow_file,
             epub_audio::epub_audio_align,

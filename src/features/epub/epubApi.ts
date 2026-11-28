@@ -60,6 +60,16 @@ export const downloadEpubFromDrive = async (
     return invoke<string>("epub_drive_download", { accessToken, driveFileId, tabId, ext });
 };
 
+/** Downloads a starter-catalog EPUB to a staging folder; returns the staged path. */
+export const downloadStarterBook = async (url: string): Promise<string> => {
+    return invoke<string>("epub_starter_download", { url });
+};
+
+/** Removes a staged starter download after it was copied into the library. */
+export const discardStarterBookDownload = async (path: string): Promise<void> => {
+    return invoke<void>("epub_starter_discard", { path });
+};
+
 export interface EpubAlignedCue {
     index: number;
     startSec: number;
