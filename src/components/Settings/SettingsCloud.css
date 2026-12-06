@@ -388,32 +388,161 @@
     text-align: center;
 }
 
-.drive-restore-panel {
+/* ---- Backup restore overlay modal ---- */
+.drive-restore-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 16000;
     display: grid;
-    gap: 10px;
-    margin-top: 14px;
-    padding: 14px;
-    border: 1px solid var(--accent-line);
-    border-radius: var(--radius);
-    background: color-mix(in srgb, var(--accent-blue) 6%, transparent);
-    animation: settings-card-in 360ms var(--ease-fluid) backwards;
+    place-items: center;
+    padding: 24px;
+    background: color-mix(in srgb, var(--bg-main) 58%, transparent);
+    backdrop-filter: blur(10px);
+    animation: motion-fade-in var(--dur-base, 180ms) var(--ease-fluid, ease) both;
 }
 
-.drive-restore-panel .drive-picker { margin-top: 0; }
-
-.drive-restore-title {
+.drive-restore-modal {
+    width: min(860px, 100%);
+    max-height: min(760px, calc(100vh - 48px));
     display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-xl, 22px);
+    background: var(--bg-panel);
+    box-shadow: var(--shadow-float, 0 28px 80px -24px rgba(0, 0, 0, 0.72));
+    color: var(--text-main);
+    font-family: var(--font-stack);
+    animation: motion-pop-in var(--dur-slow, 280ms) var(--ease-spring, cubic-bezier(0.2, 0.8, 0.2, 1)) backwards;
+}
+
+.drive-restore-modal-head {
+    display: flex;
+    align-items: flex-start;
     justify-content: space-between;
-    align-items: center;
-    gap: 12px;
+    gap: 16px;
+    padding: 20px 20px 14px 24px;
+    border-bottom: 1px solid var(--line);
+}
+
+.drive-restore-modal-heading {
     min-width: 0;
+}
+
+.drive-restore-modal-eyebrow {
+    margin: 0 0 4px;
+    color: var(--accent-blue);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.22em;
+}
+
+.drive-restore-modal-heading h2 {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 19px;
+    font-weight: 600;
     color: var(--text-main);
 }
 
-.drive-restore-title strong {
+.drive-restore-modal-size {
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.drive-restore-modal-subtitle {
+    margin: 4px 0 0;
+    color: var(--text-muted);
+    font-size: 12px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.drive-restore-modal-close {
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+}
+
+.drive-restore-modal-close:hover:not(:disabled) {
+    background: var(--surface-2);
+    color: var(--text-main);
+}
+
+.drive-restore-modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 24px 20px;
+}
+
+.drive-restore-modal-hint {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.drive-restore-modal-body .drive-picker {
+    margin-top: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.drive-restore-modal-body .drive-picker-list {
+    max-height: min(400px, 46vh);
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+}
+
+.drive-restore-modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 24px 18px;
+    border-top: 1px solid var(--line);
+    background: var(--surface-1);
+}
+
+.drive-restore-modal-summary {
+    color: var(--text-muted);
+    font-size: 12.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.drive-restore-modal-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.drive-restore-modal button:disabled {
+    cursor: default;
+    opacity: 0.45;
 }
 
 /* ---- Dictionary database ---- */
@@ -503,6 +632,12 @@
     animation: settings-card-in 320ms var(--ease-fluid) backwards;
 }
 
+.drive-message.is-error {
+    border-color: color-mix(in srgb, var(--danger, #e5645f) 55%, var(--line));
+    background: color-mix(in srgb, var(--danger, #e5645f) 14%, var(--bg-panel));
+    color: var(--text-main);
+}
+
 @media (max-width: 760px) {
     .drive-connection,
     .drive-section-heading {
@@ -538,4 +673,8 @@
 
     .drive-picker-search { width: 100%; }
     .drive-picker-actions { width: 100%; }
+
+    .drive-restore-overlay { padding: 12px; }
+    .drive-restore-modal-foot { flex-direction: column; align-items: stretch; }
+    .drive-restore-modal-actions { justify-content: flex-end; }
 }

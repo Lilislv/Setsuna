@@ -1,7 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod dictionary_engine;
-#[cfg(feature = "private-reader")]
-mod yatsu;
 use dictionary_engine::*;
 
 #[cfg(target_os = "windows")]
@@ -74,7 +72,10 @@ use windows::Win32::UI::Accessibility::{
 };
 
 mod ai_assistant;
+mod hari;
+mod database_access;
 mod dictionary_share;
+mod drive_download;
 mod core;
 mod dictionary_import;
 mod epub_audio;
@@ -84,8 +85,11 @@ mod manga_catalog;
 mod manga_ocr_server;
 mod mokuro_setup;
 mod ws_discover;
+mod update_channel;
 #[cfg(target_os = "windows")]
 mod global_lookup;
+#[cfg(target_os = "windows")]
+mod clipboard_watch;
 #[cfg(target_os = "linux")]
 mod hover_lookup;
 mod japanese_tokenizer;
@@ -753,6 +757,22 @@ pub struct JlModeState {
     /// Whether the Flow window is shown (it is shown/hidden through Win32
     /// directly, so the window's own visibility flag is not reliable).
     pub visible: AtomicBool,
+    /// While Flow is collapsed into its bubble: the full window size and where
+    /// the bubble sits inside it (logical px), to expand back around the bubble.
+    pub collapsed: Mutex<Option<FlowCollapsedRect>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct FlowCollapsedRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub bubble_x: f64,
+    pub bubble_y: f64,
+    /// The bubble has its own place: expanding puts Flow back where it was
+    /// instead of around the bubble.
+    pub detached: bool,
 }
 
 /// Where the looked-up word is on screen (logical px): the lookup window is
@@ -768,6 +788,10 @@ pub struct FlowLookupAnchor {
 pub struct JlLookupState {
     pub payload: Mutex<Option<Value>>,
     pub anchor: Mutex<FlowLookupAnchor>,
+    /// The lookup window is on screen (shown/hidden through Win32 directly).
+    pub shown: AtomicBool,
+    /// A thread is watching for clicks/taps outside the Flow windows.
+    pub watching: AtomicBool,
 }
 
 pub struct FlowTimerState {
@@ -1171,10 +1195,9 @@ fn install_panic_logger() {
     }));
 }
 
-fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
+fn open_db(app: &tauri::AppHandle) -> Result<database_access::DatabaseConnection, String> {
     let db_path = get_dictionary_db_path(app)?;
-    let mut db = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    core::database::configure_connection(&db)?;
+    let mut db = database_access::DatabaseConnection::open(&db_path)?;
     core::database::ensure_canonical_schema(&mut db)?;
     Ok(db)
 }
@@ -1222,7 +1245,13 @@ fn available_space_for_path(path: &Path) -> Option<u64> {
         .map(|disk| disk.available_space())
 }
 
-fn emit_drive_progress(app: &tauri::AppHandle, operation: &str, transferred: u64, total: u64) {
+fn emit_drive_progress_phase(
+    app: &tauri::AppHandle,
+    operation: &str,
+    transferred: u64,
+    total: u64,
+    phase: Option<&str>,
+) {
     let percent = if total == 0 {
         0
     } else {
@@ -1235,6 +1264,7 @@ fn emit_drive_progress(app: &tauri::AppHandle, operation: &str, transferred: u64
             transferred,
             total,
             percent,
+            phase: phase.map(str::to_string),
         },
     );
 }
@@ -1250,18 +1280,16 @@ fn resumable_next_offset(range: Option<&str>) -> u64 {
 async fn query_resumable_upload_offset(
     client: &reqwest::Client,
     url: &str,
-    token: &str,
     file_len: u64,
 ) -> Result<u64, String> {
     let response = client
         .put(url)
-        .bearer_auth(token)
         .header("Content-Length", "0")
         .header("Content-Range", format!("bytes */{}", file_len))
         .body(Vec::<u8>::new())
         .send()
         .await
-        .map_err(|error| format!("Failed to query dictionary upload state: {}", error))?;
+        .map_err(|error| format!("Failed to query dictionary upload state: {}", error.without_url()))?;
 
     if response.status().is_success() {
         return Ok(file_len);
@@ -1287,17 +1315,53 @@ async fn query_resumable_upload_offset(
     ))
 }
 
+fn dictionary_effective_size(path: &Path) -> u64 {
+    let main_size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    let wal_size = fs::metadata(sqlite_sidecar(path, "-wal"))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    main_size.saturating_add(wal_size)
+}
+
 #[tauri::command]
 fn get_dictionary_storage_info(app: tauri::AppHandle) -> Result<DictionaryStorageInfo, String> {
     let path = get_dictionary_db_path(&app)?;
-    let size = fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let size = dictionary_effective_size(&path);
     Ok(DictionaryStorageInfo {
         path: path.to_string_lossy().into_owned(),
         size,
         available_bytes: available_space_for_path(&path),
     })
+}
+
+/// Folds any pending SQLite WAL frames into `dictionary.db` and returns the
+/// exact post-checkpoint byte size so `X-Upload-Content-Length` matches what
+/// `upload_db_to_drive` actually sends to Google Drive.
+#[tauri::command]
+async fn prepare_dictionary_for_upload(app: tauri::AppHandle) -> Result<DictionaryStorageInfo, String> {
+    let db_path = get_dictionary_db_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<DictionaryStorageInfo, String> {
+        if !db_path.exists() {
+            return Err("Dictionary database does not exist yet.".to_string());
+        }
+        #[cfg(target_os = "windows")]
+        let _pause = global_lookup::pause_live_lookup_db();
+        let _exclusive = database_access::replacing_blocking(Duration::from_secs(3))?;
+        checkpoint_dictionary_wal(&db_path)?;
+        let size = fs::metadata(&db_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        if size == 0 {
+            return Err("Dictionary database is empty.".to_string());
+        }
+        Ok(DictionaryStorageInfo {
+            path: db_path.to_string_lossy().into_owned(),
+            size,
+            available_bytes: available_space_for_path(&db_path),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1362,9 +1426,19 @@ fn checkpoint_dictionary_wal(db_path: &Path) -> Result<(), String> {
     }
     let conn = Connection::open(db_path).map_err(|e| format!("Failed to open dictionary database: {}", e))?;
     conn.busy_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
-        .map_err(|e| format!("Failed to checkpoint dictionary database: {}", e))
-        .and_then(|busy| if busy == 0 { Ok(()) } else { Err("Dictionary database is busy; try again after the current import or lookup finishes.".to_string()) })
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
+            .map_err(|e| format!("Failed to checkpoint dictionary database: {}", e))?;
+        if busy == 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("Dictionary database is busy; try again after the current import or lookup finishes.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
 }
 
 fn sqlite_sidecar(db_path: &Path, suffix: &str) -> PathBuf {
@@ -1382,11 +1456,22 @@ async fn upload_db_to_drive(
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     let db_path = get_dictionary_db_path(&app)?;
-    {
+    if !db_path.exists() {
+        return Err("Dictionary database does not exist yet.".to_string());
+    }
+    let wal_has_data = fs::metadata(sqlite_sidecar(&db_path, "-wal"))
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
+    if wal_has_data {
         let path = db_path.clone();
-        tauri::async_runtime::spawn_blocking(move || checkpoint_dictionary_wal(&path))
-            .await
-            .map_err(|e| e.to_string())??;
+        tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(target_os = "windows")]
+            let _pause = global_lookup::pause_live_lookup_db();
+            let _exclusive = database_access::replacing_blocking(Duration::from_secs(3))?;
+            checkpoint_dictionary_wal(&path)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
     let mut file = tokio::fs::File::open(&db_path)
         .await
@@ -1396,8 +1481,15 @@ async fn upload_db_to_drive(
         .await
         .map_err(|e| format!("Failed to inspect dictionary database: {}", e))?
         .len();
-    let client = reqwest::Client::new();
-    emit_drive_progress(&app, "upload", 0, file_len);
+    if file_len == 0 {
+        return Err("Dictionary database is empty.".to_string());
+    }
+    let client = http_client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+    emit_drive_progress_phase(&app, "upload", 0, file_len, Some("uploading"));
 
     if !url.contains("uploadType=resumable") && !url.contains("upload_id=") {
         let stream = tokio_util::io::ReaderStream::new(file);
@@ -1410,7 +1502,7 @@ async fn upload_db_to_drive(
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("Failed to upload dictionary database: {}", e))?;
+            .map_err(|e| format!("Failed to upload dictionary database: {}", e.without_url()))?;
         if !res.status().is_success() {
             let status = res.status();
             let body = res.text().await.unwrap_or_default();
@@ -1419,7 +1511,7 @@ async fn upload_db_to_drive(
                 status, body
             ));
         }
-        emit_drive_progress(&app, "upload", file_len, file_len);
+        emit_drive_progress_phase(&app, "upload", file_len, file_len, Some("uploading"));
         return Ok(());
     }
 
@@ -1438,9 +1530,11 @@ async fn upload_db_to_drive(
         let mut attempts = 0_u8;
         loop {
             attempts += 1;
+            // The resumable session URI (`upload_id=...`) acts as the session
+            // credential; omitting Bearer avoids 401 failures if a multi-GB
+            // upload runs past the 1-hour access token lifetime.
             let result = client
                 .put(&url)
-                .bearer_auth(&token)
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Length", amount.to_string())
                 .header(
@@ -1480,7 +1574,7 @@ async fn upload_db_to_drive(
                     if retryable && attempts < 4 {
                         tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
                         if let Ok(confirmed) =
-                            query_resumable_upload_offset(&client, &url, &token, file_len).await
+                            query_resumable_upload_offset(&client, &url, file_len).await
                         {
                             if confirmed > offset {
                                 offset = confirmed;
@@ -1498,7 +1592,7 @@ async fn upload_db_to_drive(
                     let _ = error;
                     tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
                     if let Ok(confirmed) =
-                        query_resumable_upload_offset(&client, &url, &token, file_len).await
+                        query_resumable_upload_offset(&client, &url, file_len).await
                     {
                         if confirmed > offset {
                             offset = confirmed;
@@ -1507,13 +1601,28 @@ async fn upload_db_to_drive(
                     }
                 }
                 Err(error) => {
-                    return Err(format!("Failed to upload dictionary database: {}", error))
+                    return Err(format!(
+                        "Failed to upload dictionary database: {}",
+                        error.without_url()
+                    ))
                 }
             }
         }
-        emit_drive_progress(&app, "upload", offset, file_len);
+        emit_drive_progress_phase(&app, "upload", offset, file_len, Some("uploading"));
     }
     Ok(())
+}
+
+static DRIVE_DOWNLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct DriveDownloadGuard(PathBuf);
+impl Drop for DriveDownloadGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(sqlite_sidecar(&self.0, "-wal"));
+        let _ = fs::remove_file(sqlite_sidecar(&self.0, "-shm"));
+        DRIVE_DOWNLOAD_ACTIVE.store(false, Ordering::SeqCst);
+    }
 }
 
 #[tauri::command]
@@ -1523,107 +1632,104 @@ async fn download_db_from_drive(
     token: String,
     expected_size: Option<u64>,
 ) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-
+    if DRIVE_DOWNLOAD_ACTIVE.swap(true, Ordering::SeqCst) {
+        return Err("A dictionary download is already running.".to_string());
+    }
     let db_path = get_data_path(&app, "dictionary.db")?;
     let temp_path = db_path.with_extension("db.drive-download");
     let rollback_path = db_path.with_extension("db.before-drive-restore");
-    let client = reqwest::Client::new();
-    let mut res = client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download dictionary database: {}", e))?;
-    if !res.status().is_success() {
-        return Err(format!(
-            "Dictionary database download failed: {}",
-            res.status()
-        ));
-    }
-    let total = expected_size.or_else(|| res.content_length()).unwrap_or(0);
-    if total > 0 {
-        if let Some(available) = available_space_for_path(&db_path) {
-            let margin = (total / 50).max(32 * 1024 * 1024);
-            if available < total.saturating_add(margin) {
-                return Err(format!(
-                    "Not enough local disk space. Need at least {} bytes, available {} bytes.",
-                    total.saturating_add(margin),
-                    available
-                ));
-            }
-        }
-    }
+    let guard = DriveDownloadGuard(temp_path.clone());
 
-    let _ = tokio::fs::remove_file(&temp_path).await;
-    let mut file = tokio::fs::File::create(&temp_path)
-        .await
-        .map_err(|e| format!("Failed to create temporary dictionary database: {}", e))?;
-    let mut downloaded = 0_u64;
-    emit_drive_progress(&app, "download", 0, total);
-    while let Some(chunk) = res
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read downloaded dictionary database: {}", e))?
-    {
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Failed to save dictionary database: {}", e))?;
-        downloaded += chunk.len() as u64;
-        emit_drive_progress(&app, "download", downloaded, total.max(downloaded));
+    if expected_size == Some(0) {
+        return Err("The dictionary on Google Drive is empty. Upload it again first.".to_string());
     }
-    file.sync_all()
-        .await
-        .map_err(|e| format!("Failed to flush dictionary database: {}", e))?;
-    drop(file);
-
-    if let Some(expected) = expected_size {
-        if downloaded != expected {
-            let _ = tokio::fs::remove_file(&temp_path).await;
+    if let (Some(total), Some(available)) = (expected_size, available_space_for_path(&db_path)) {
+        let margin = (total / 50).max(32 * 1024 * 1024);
+        if available < total.saturating_add(margin) {
             return Err(format!(
-                "Downloaded dictionary size mismatch: expected {}, received {} bytes.",
-                expected, downloaded
+                "Not enough local disk space. Need at least {} bytes, available {} bytes.",
+                total.saturating_add(margin),
+                available
             ));
         }
     }
-    let header = {
-        use tokio::io::AsyncReadExt;
-        let mut header = [0_u8; 16];
-        let read = match tokio::fs::File::open(&temp_path).await {
-            Ok(mut downloaded_file) => downloaded_file.read(&mut header).await.unwrap_or(0),
-            Err(_) => 0,
-        };
-        read == header.len() && &header == b"SQLite format 3\0"
-    };
-    if !header {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err("Downloaded file is not a SQLite dictionary database.".to_string());
-    }
 
-    // Fold the current WAL into the old file so the rollback copy is complete,
-    // and so no stale -wal/-shm is replayed on top of the restored database.
-    {
-        let path = db_path.clone();
-        tauri::async_runtime::spawn_blocking(move || checkpoint_dictionary_wal(&path))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
-    let _ = tokio::fs::remove_file(&rollback_path).await;
-    if tokio::fs::try_exists(&db_path).await.unwrap_or(false) {
-        tokio::fs::rename(&db_path, &rollback_path)
-            .await
-            .map_err(|e| format!("Failed to prepare dictionary replacement: {}", e))?;
-    }
-    if let Err(error) = tokio::fs::rename(&temp_path, &db_path).await {
-        if tokio::fs::try_exists(&rollback_path).await.unwrap_or(false) {
-            let _ = tokio::fs::rename(&rollback_path, &db_path).await;
+    let downloaded = drive_download::download(
+        &drive_download::client()?,
+        &url,
+        &token,
+        &temp_path,
+        expected_size,
+        |done, total, phase| {
+            emit_drive_progress_phase(&app, "download", done, total, Some(phase));
+        },
+    )
+    .await?;
+
+    let replace_temp = temp_path.clone();
+    let replace_db = db_path.clone();
+    let replace_rollback = rollback_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        // Keep cleanup/active guard alive through validation and replacement.
+        let _guard = guard;
+        let mut header = [0_u8; 16];
+        fs::File::open(&replace_temp)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|e| format!("Failed to read downloaded dictionary database: {}", e))?;
+        if &header != b"SQLite format 3\0" {
+            return Err("Downloaded file is not a SQLite dictionary database.".to_string());
         }
-        return Err(format!("Failed to apply downloaded dictionary: {}", error));
-    }
-    for suffix in ["-wal", "-shm"] {
-        let _ = tokio::fs::remove_file(sqlite_sidecar(&db_path, suffix)).await;
-    }
-    emit_drive_progress(&app, "download", downloaded, downloaded);
+        {
+            let mut validation = Connection::open(&replace_temp)
+                .map_err(|e| format!("Failed to open downloaded dictionary database: {}", e))?;
+            let check: String = validation
+                .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                .map_err(|e| format!("Failed to verify downloaded dictionary: {}", e))?;
+            if check != "ok" {
+                return Err(format!("Downloaded dictionary is damaged: {}", check));
+            }
+            if !core::database::table_exists(&validation, "entries")?
+                && !core::database::table_exists(&validation, "dictionary")?
+            {
+                return Err("The downloaded SQLite file is not a Setsuna dictionary.".to_string());
+            }
+            core::database::configure_connection(&validation)?;
+            core::database::ensure_canonical_schema(&mut validation)?;
+            validation
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
+                .map_err(|e| format!("Failed to prepare downloaded dictionary: {}", e))?;
+        }
+        // Release background Windows live-lookup handle & acquire exclusive DB lock
+        // so renaming `dictionary.db` never fails with OS sharing violation (error 32).
+        #[cfg(target_os = "windows")]
+        let _pause = global_lookup::pause_live_lookup_db();
+        let _exclusive = database_access::replacing_blocking(Duration::from_secs(3))?;
+
+        checkpoint_dictionary_wal(&replace_db)?;
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(sqlite_sidecar(&replace_db, suffix));
+        }
+        let _ = fs::remove_file(&replace_rollback);
+        if replace_db.exists() {
+            fs::rename(&replace_db, &replace_rollback)
+                .map_err(|e| format!("Failed to prepare dictionary replacement: {}", e))?;
+        }
+        if let Err(error) = fs::rename(&replace_temp, &replace_db) {
+            if replace_rollback.exists() {
+                let _ = fs::rename(&replace_rollback, &replace_db);
+            }
+            return Err(format!("Failed to apply downloaded dictionary: {}", error));
+        }
+        let _ = fs::remove_file(&replace_rollback);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(sqlite_sidecar(&replace_db, suffix));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Dictionary restore worker failed: {}", e))??;
+
+    emit_drive_progress_phase(&app, "download", downloaded, downloaded, Some("done"));
     Ok(())
 }
 
@@ -1840,6 +1946,8 @@ fn flow_hwnd(window: &tauri::WebviewWindow) -> Option<windows::Win32::Foundation
 
 fn show_flow_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
+    webview_recovery::set_visible(window, true);
+    #[cfg(target_os = "windows")]
     if let Some(hwnd) = flow_hwnd(window) {
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -1869,6 +1977,7 @@ fn hide_flow_window(window: &tauri::WebviewWindow) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        webview_recovery::set_visible(window, false);
         return;
     }
     let _ = window.hide();
@@ -1882,7 +1991,7 @@ fn set_flow_visible(app: &AppHandle, visible: bool) {
 }
 
 fn build_flow_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
-    tauri::WebviewWindowBuilder::new(app, "jl_mode", WebviewUrl::App("jl-window.html".into()))
+    let window = tauri::WebviewWindowBuilder::new(app, "jl_mode", WebviewUrl::App("jl-window.html".into()))
         .title("Setsuna Flow")
         .visible(false)
         .focused(false)
@@ -1898,7 +2007,94 @@ fn build_flow_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .inner_size(900.0, 236.0)
         .min_inner_size(260.0, 136.0)
         .build()
-        .map_err(|error| format!("Failed to create Setsuna Flow window: {error}"))
+        .map_err(|error| format!("Failed to create Setsuna Flow window: {error}"))?;
+    restore_flow_geometry(&window);
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) {
+            schedule_flow_geometry_save(&handle);
+        }
+    });
+    Ok(window)
+}
+
+// Flow's place and size survive a restart (the window-state plugin only keeps
+// the main window: it would also save Flow while folded into the bubble).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct FlowGeometry {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+static FLOW_GEOMETRY_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn flow_geometry_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|dir| dir.join("flow-window.json"))
+}
+
+fn restore_flow_geometry(window: &tauri::WebviewWindow) {
+    let Some(path) = flow_geometry_path(window.app_handle()) else { return };
+    let Some(saved) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<FlowGeometry>(&raw).ok())
+    else {
+        return;
+    };
+    if saved.width < FLOW_MIN_WIDTH || saved.height < FLOW_MIN_HEIGHT {
+        return;
+    }
+    // Skip a place on a monitor that is gone: its grab corner must be on a screen.
+    let on_screen = window.available_monitors().map(|monitors| monitors.iter().any(|monitor| {
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        let (left, top) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+        let (right, bottom) = (left + area.size.width as f64 / scale, top + area.size.height as f64 / scale);
+        let (x, y) = (saved.x + 60.0, saved.y + 30.0);
+        x >= left && x < right && y >= top && y < bottom
+    })).unwrap_or(false);
+    let _ = window.set_size(tauri::LogicalSize::new(saved.width, saved.height));
+    if on_screen {
+        let _ = window.set_position(tauri::LogicalPosition::new(saved.x, saved.y));
+    }
+}
+
+/// Saves Flow's rect at most every 0.7 s while it is being moved or resized.
+/// Folded into the bubble it is not saved (that is the bubble's place).
+fn schedule_flow_geometry_save(app: &AppHandle) {
+    if FLOW_GEOMETRY_SAVE_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        FLOW_GEOMETRY_SAVE_PENDING.store(false, Ordering::SeqCst);
+        let collapsed = app
+            .try_state::<JlModeState>()
+            .map(|state| state.collapsed.lock().unwrap_or_else(|error| error.into_inner()).is_some())
+            .unwrap_or(false);
+        let Some(window) = app.get_webview_window("jl_mode") else { return };
+        if collapsed || window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let (Ok(scale), Ok(position), Ok(size)) = (window.scale_factor(), window.outer_position(), window.inner_size()) else { return };
+        let geometry = FlowGeometry {
+            x: position.x as f64 / scale,
+            y: position.y as f64 / scale,
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+        };
+        if geometry.width < FLOW_MIN_WIDTH || geometry.height < FLOW_MIN_HEIGHT {
+            return;
+        }
+        if let (Some(path), Ok(raw)) = (flow_geometry_path(&app), serde_json::to_string(&geometry)) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, raw);
+        }
+    });
 }
 
 fn build_flow_lookup_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
@@ -1968,9 +2164,7 @@ fn open_jl_mode_window(
 
 #[tauri::command]
 fn close_jl_mode_window(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("jl_lookup") {
-        hide_flow_window(&window);
-    }
+    hide_flow_lookup(&app);
     if let Some(window) = app.get_webview_window("jl_mode") {
         hide_flow_window(&window);
     }
@@ -2046,7 +2240,94 @@ fn show_jl_lookup_window(
         .emit("jl_lookup_result", payload)
         .map_err(|error| error.to_string())?;
     show_flow_window(&window);
+    state.shown.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    watch_flow_lookup_outside_clicks(app.clone());
     Ok(())
+}
+
+/// Hides the Flow lookup window and tells Flow (its auto-collapse waits for it).
+fn hide_flow_lookup(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("jl_lookup") {
+        hide_flow_window(&window);
+    }
+    if let Some(state) = app.try_state::<JlLookupState>() {
+        state.shown.store(false, Ordering::SeqCst);
+    }
+    let _ = app.emit("jl_lookup_hidden", ());
+}
+
+/// Both Flow windows are non-focusable and a click or tap on the game never
+/// reaches them, so while the lookup is open a thread watches for one outside
+/// Flow and its lookup and closes the lookup. A mouse click shows up in the
+/// left button's async state. A finger tap does not (touch is turned into
+/// mouse messages per window, past the global input state), but it moves the
+/// cursor to the tapped point while Windows keeps the cursor suppressed
+/// (CURSOR_SUPPRESSED), so a jump of the suppressed cursor counts as a tap.
+#[cfg(target_os = "windows")]
+fn watch_flow_lookup_outside_clicks(app: AppHandle) {
+    let Some(state) = app.try_state::<JlLookupState>() else { return };
+    if state.watching.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        use winapi::shared::windef::{HWND as RawHwnd, POINT as RawPoint, RECT};
+        use winapi::um::winuser::{GetAsyncKeyState, GetCursorInfo, GetWindowRect, CURSORINFO, VK_LBUTTON};
+        const CURSOR_SUPPRESSED: u32 = 0x0000_0002;
+        let button_down = || (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0;
+        // (suppressed by touch/pen, position)
+        let cursor = || -> Option<(bool, RawPoint)> {
+            let mut info: CURSORINFO = unsafe { std::mem::zeroed() };
+            info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            (unsafe { GetCursorInfo(&mut info) } != 0)
+                .then(|| (info.flags & CURSOR_SUPPRESSED != 0, info.ptScreenPos))
+        };
+        let rect_of = |label: &str| -> Option<RECT> {
+            let window = app.get_webview_window(label)?;
+            let hwnd = window.hwnd().ok()?.0 as RawHwnd;
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
+        };
+        let mut was_down = button_down();
+        let mut last_point = cursor().map(|(_, point)| (point.x, point.y));
+        loop {
+            std::thread::sleep(Duration::from_millis(30));
+            let state = app.state::<JlLookupState>();
+            if !state.shown.load(Ordering::SeqCst) {
+                state.watching.store(false, Ordering::SeqCst);
+                // Shown again between the check and the store: keep watching.
+                if state.shown.load(Ordering::SeqCst) && !state.watching.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                break;
+            }
+            let down = button_down();
+            let now = cursor();
+            let now_point = now.map(|(_, point)| (point.x, point.y));
+            let touch_tap = matches!(now, Some((true, _))) && now_point != last_point;
+            last_point = now_point;
+            if (down && !was_down) || touch_tap {
+                let mut point = RawPoint { x: 0, y: 0 };
+                if let Some((_, tapped)) = now.filter(|_| touch_tap) {
+                    point = tapped;
+                } else if unsafe { GetCursorPos(&mut point) } == 0 {
+                    was_down = down;
+                    continue;
+                }
+                {
+                    let inside = ["jl_mode", "jl_lookup"].iter().filter_map(|label| rect_of(label)).any(|rect| {
+                        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+                    });
+                    if !inside {
+                        state.shown.store(false, Ordering::SeqCst);
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || hide_flow_lookup(&handle));
+                    }
+                }
+            }
+            was_down = down;
+        }
+    });
 }
 
 /// Called by the lookup popup with the height its article needs.
@@ -2069,9 +2350,130 @@ fn get_jl_lookup_payload(state: State<'_, JlLookupState>) -> Option<Value> {
 
 #[tauri::command]
 fn hide_jl_lookup_window(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("jl_lookup") {
-        hide_flow_window(&window);
+    hide_flow_lookup(&app);
+}
+
+const FLOW_BUBBLE_SIZE: f64 = 56.0;
+const FLOW_MIN_WIDTH: f64 = 260.0;
+const FLOW_MIN_HEIGHT: f64 = 136.0;
+
+/// The monitor work area (logical px) the window is on.
+fn flow_work_area(window: &tauri::WebviewWindow) -> (f64, f64, f64, f64) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    match monitor {
+        Some(monitor) => {
+            let scale = monitor.scale_factor();
+            let area = monitor.work_area();
+            let left = area.position.x as f64 / scale;
+            let top = area.position.y as f64 / scale;
+            (left, top, left + area.size.width as f64 / scale, top + area.size.height as f64 / scale)
+        }
+        None => (0.0, 0.0, 1920.0, 1080.0),
     }
+}
+
+/// Is the point (logical px) inside some monitor's work area?
+fn flow_point_on_screen(window: &tauri::WebviewWindow, x: f64, y: f64) -> bool {
+    window.available_monitors().map(|monitors| monitors.iter().any(|monitor| {
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        let (left, top) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+        let (right, bottom) = (left + area.size.width as f64 / scale, top + area.size.height as f64 / scale);
+        x >= left && y >= top && x + FLOW_BUBBLE_SIZE <= right && y + FLOW_BUBBLE_SIZE <= bottom
+    })).unwrap_or(false)
+}
+
+/// Collapses Flow into a small bubble (so the game under it gets its clicks
+/// and taps back) or expands it again.
+/// `bubble_x`/`bubble_y`: where the bubble goes inside the full window.
+/// `detached`: the bubble keeps its own place (`home_x`/`home_y`, screen
+/// logical px, where it was last time) and Flow expands back where it was;
+/// otherwise Flow expands around wherever the bubble is now.
+#[tauri::command]
+fn set_flow_collapsed(
+    app: AppHandle,
+    state: State<'_, JlModeState>,
+    collapsed: bool,
+    bubble_x: Option<f64>,
+    bubble_y: Option<f64>,
+    detached: Option<bool>,
+    home_x: Option<f64>,
+    home_y: Option<f64>,
+) -> Result<bool, String> {
+    let Some(window) = app.get_webview_window("jl_mode") else { return Ok(false) };
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.inner_size().map_err(|error| error.to_string())?;
+    let (x, y) = (position.x as f64 / scale, position.y as f64 / scale);
+    let (width, height) = (size.width as f64 / scale, size.height as f64 / scale);
+    let mut stored = state.collapsed.lock().unwrap_or_else(|error| error.into_inner());
+
+    if collapsed {
+        if stored.is_some() {
+            return Ok(true);
+        }
+        hide_flow_lookup(&app);
+        let bubble_x = bubble_x.unwrap_or(width - FLOW_BUBBLE_SIZE).clamp(0.0, (width - FLOW_BUBBLE_SIZE).max(0.0));
+        let bubble_y = bubble_y.unwrap_or(0.0).clamp(0.0, (height - FLOW_BUBBLE_SIZE).max(0.0));
+        let detached = detached.unwrap_or(false);
+        *stored = Some(FlowCollapsedRect { x, y, width, height, bubble_x, bubble_y, detached });
+        let (to_x, to_y) = match (home_x, home_y) {
+            (Some(home_x), Some(home_y)) if detached && flow_point_on_screen(&window, home_x, home_y) => (home_x, home_y),
+            _ => (x + bubble_x, y + bubble_y),
+        };
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(FLOW_BUBBLE_SIZE, FLOW_BUBBLE_SIZE)));
+        let _ = window.set_size(tauri::LogicalSize::new(FLOW_BUBBLE_SIZE, FLOW_BUBBLE_SIZE));
+        let _ = window.set_position(tauri::LogicalPosition::new(to_x, to_y));
+        return Ok(true);
+    }
+
+    let Some(rect) = stored.take() else {
+        // Not collapsed (or the page reloaded): make sure it is not stuck tiny.
+        if width < FLOW_MIN_WIDTH || height < FLOW_MIN_HEIGHT {
+            let _ = window.set_min_size(Some(tauri::LogicalSize::new(FLOW_MIN_WIDTH, FLOW_MIN_HEIGHT)));
+            let _ = window.set_size(tauri::LogicalSize::new(900.0, 236.0));
+        }
+        return Ok(false);
+    };
+    let (new_x, new_y) = if rect.detached {
+        (rect.x, rect.y)
+    } else {
+        let (left, top, right, bottom) = flow_work_area(&window);
+        (
+            (x - rect.bubble_x).clamp(left, (right - rect.width).max(left)),
+            (y - rect.bubble_y).clamp(top, (bottom - rect.height).max(top)),
+        )
+    };
+    let _ = window.set_size(tauri::LogicalSize::new(rect.width, rect.height));
+    let _ = window.set_position(tauri::LogicalPosition::new(new_x, new_y));
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(FLOW_MIN_WIDTH, FLOW_MIN_HEIGHT)));
+    Ok(false)
+}
+
+/// Moves (dx, dy) or resizes (dw, dh) Flow by logical px. Finger drags use it:
+/// the native drag/resize loops only follow a held mouse button.
+#[tauri::command]
+fn nudge_flow_window(app: AppHandle, dx: f64, dy: f64, dw: f64, dh: f64) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("jl_mode") else { return Ok(()) };
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    if dx != 0.0 || dy != 0.0 {
+        let position = window.outer_position().map_err(|error| error.to_string())?;
+        let _ = window.set_position(tauri::LogicalPosition::new(
+            position.x as f64 / scale + dx,
+            position.y as f64 / scale + dy,
+        ));
+    }
+    if dw != 0.0 || dh != 0.0 {
+        let size = window.inner_size().map_err(|error| error.to_string())?;
+        let width = (size.width as f64 / scale + dw).max(FLOW_MIN_WIDTH);
+        let height = (size.height as f64 / scale + dh).max(FLOW_MIN_HEIGHT);
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2079,15 +2481,34 @@ fn get_flow_timer_state(state: State<'_, FlowTimerState>) -> bool {
     state.paused.load(Ordering::SeqCst)
 }
 
+/// Starts the clipboard change listener; false = not available, poll instead.
 #[tauri::command]
-fn set_flow_timer_state(state: State<'_, FlowTimerState>, paused: bool) -> bool {
-    state.paused.store(paused, Ordering::SeqCst);
+fn start_clipboard_watch(app: AppHandle) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        clipboard_watch::start(app)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+// Windows that show the timer listen to this instead of polling it.
+#[tauri::command]
+fn set_flow_timer_state(app: AppHandle, state: State<'_, FlowTimerState>, paused: bool) -> bool {
+    if state.paused.swap(paused, Ordering::SeqCst) != paused {
+        let _ = app.emit("flow_timer_state", paused);
+    }
     paused
 }
 
 #[tauri::command]
-fn toggle_flow_timer(state: State<'_, FlowTimerState>) -> bool {
-    !state.paused.fetch_xor(true, Ordering::SeqCst)
+fn toggle_flow_timer(app: AppHandle, state: State<'_, FlowTimerState>) -> bool {
+    let paused = !state.paused.fetch_xor(true, Ordering::SeqCst);
+    let _ = app.emit("flow_timer_state", paused);
+    paused
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2353,7 +2774,7 @@ fn update_discord_presence_blocking(
 }
 
 #[cfg(target_os = "windows")]
-fn get_icon_as_base64(path: &str) -> Option<String> {
+pub(crate) fn get_icon_as_base64(path: &str) -> Option<String> {
     let wide_path: Vec<u16> = std::ffi::OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -2643,7 +3064,7 @@ fn render_svg_icon(data: &[u8], size: u32) -> Option<image::RgbaImage> {
 }
 
 #[cfg(target_os = "linux")]
-fn get_icon_as_base64(path: &str) -> Option<String> {
+pub(crate) fn get_icon_as_base64(path: &str) -> Option<String> {
     let executable = Path::new(path).file_name()?.to_string_lossy().to_string();
     let icon = desktop_entry_icons().get(&executable)?;
     let icon_file = resolve_icon_file(icon)?;
@@ -2665,7 +3086,7 @@ fn get_icon_as_base64(path: &str) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn get_icon_as_base64(_path: &str) -> Option<String> {
+pub(crate) fn get_icon_as_base64(_path: &str) -> Option<String> {
     None
 }
 
@@ -3772,6 +4193,17 @@ fn bind_lan_listener(port: u16) -> std::io::Result<TcpListener> {
     }
 }
 
+/// How long a LAN server's accept loop sleeps when nothing is waiting: 50 ms
+/// while clients are talking to it, 250 ms after 3 s without requests, so an
+/// enabled-but-unused server does not wake the CPU 20 times a second.
+fn lan_accept_backoff(last_request: Instant) -> Duration {
+    if last_request.elapsed() > Duration::from_secs(3) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(50)
+    }
+}
+
 fn read_http_request(stream: &mut TcpStream) -> std::io::Result<String> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 8192];
@@ -3883,9 +4315,11 @@ fn start_text_sync_server(
     let app_for_thread = app.clone();
 
     std::thread::spawn(move || {
+        let mut last_request = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _addr)) => {
+                    last_request = Instant::now();
                     prepare_accepted_stream(&stream);
                     if let Ok(request) = read_http_request(&mut stream) {
                         let response = handle_text_sync_request(
@@ -3899,7 +4333,7 @@ fn start_text_sync_server(
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(lan_accept_backoff(last_request));
                 }
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(200));
@@ -4336,9 +4770,11 @@ fn start_capture_agent_server(
 
     let server_token = token.clone();
     std::thread::spawn(move || {
+        let mut last_request = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _addr)) => {
+                    last_request = Instant::now();
                     prepare_accepted_stream(&stream);
                     if let Ok(request) = read_http_request(&mut stream) {
                         let response = handle_capture_agent_request(&request, &server_token);
@@ -4346,7 +4782,7 @@ fn start_capture_agent_server(
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(lan_accept_backoff(last_request));
                 }
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(200));
@@ -5822,6 +6258,10 @@ Host: x
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn show_main_from_tray(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    if let Some(webview) = app.get_webview_window("main") {
+        webview_recovery::set_visible(&webview, true);
+    }
     if let Some(window) = app.get_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -5837,6 +6277,11 @@ fn hide_windows_to_tray(app: &AppHandle) {
     let _ = app.emit("setsuna://tray-state", true);
     if let Some(window) = app.get_window("main") {
         let _ = window.hide();
+    }
+    // In the tray nobody sees the page: let WebView2 throttle it.
+    #[cfg(target_os = "windows")]
+    if let Some(webview) = app.get_webview_window("main") {
+        webview_recovery::set_visible(&webview, false);
     }
     if let Some(window) = app.get_webview_window("jl_mode") {
         let _ = window.hide();
@@ -5890,6 +6335,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_quit" => {
                 APP_EXIT_REQUESTED.store(true, Ordering::SeqCst);
                 ai_assistant::shutdown(app);
+                hari::shutdown(app);
                 app.exit(0);
             }
             _ => {}
@@ -5934,6 +6380,8 @@ struct DriveTransferProgress {
     transferred: u64,
     total: u64,
     percent: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -5994,10 +6442,13 @@ fn main() {
     let jl_mode_state = JlModeState {
         last_line: Mutex::new(String::new()),
         visible: AtomicBool::new(false),
+        collapsed: Mutex::new(None),
     };
     let jl_lookup_state = JlLookupState {
         payload: Mutex::new(None),
         anchor: Mutex::new(FlowLookupAnchor::default()),
+        shown: AtomicBool::new(false),
+        watching: AtomicBool::new(false),
     };
     let flow_timer_state = FlowTimerState {
         paused: AtomicBool::new(true),
@@ -6037,21 +6488,11 @@ fn main() {
         .manage(jl_mode_state)
         .manage(jl_lookup_state)
         .manage(flow_timer_state)
-        .invoke_handler({
-            let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
-            #[cfg(feature = "private-reader")]
-            yatsu::set_yatsu_workspace,
-            #[cfg(feature = "private-reader")]
-            yatsu::show_yatsu_lookup,
-            #[cfg(feature = "private-reader")]
-            yatsu::dismiss_yatsu_lookup,
-            #[cfg(feature = "private-reader")]
-            yatsu::get_yatsu_request,
-            #[cfg(feature = "private-reader")]
-            yatsu::highlight_yatsu_match,
+        .invoke_handler(tauri::generate_handler![
             dictionary_share::share_dictionaries,
             dictionary_share::receive_shared_dictionaries,
             dictionary_share::inspect_shared_dictionaries,
+            update_channel::check_unstable_update,
             ai_assistant::ai_status,
             ai_assistant::ai_download_model,
             ai_assistant::ai_cancel_download,
@@ -6062,6 +6503,17 @@ fn main() {
             ai_assistant::ai_cancel,
             ai_assistant::ai_history_load,
             ai_assistant::ai_history_save,
+            hari::hari_get_status,
+            hari::hari_sync_target,
+            hari::hari_detach,
+            hari::hari_list_scripts,
+            hari::hari_toggle_favorite,
+            hari::hari_set_script_emulator,
+            hari::hari_set_agent_dir,
+            hari::hari_install_engine,
+            hari::hari_update_scripts,
+            hari::hari_clear_logs,
+            hari::hari_pick_window_drag,
             text_stats::count_text_stats,
             system_fonts::list_system_fonts,
             local_audio::inspect_local_audio_database,
@@ -6126,9 +6578,12 @@ fn main() {
             fit_jl_lookup_window,
             get_jl_lookup_payload,
             hide_jl_lookup_window,
+            set_flow_collapsed,
+            nudge_flow_window,
             get_flow_timer_state,
             set_flow_timer_state,
             toggle_flow_timer,
+            start_clipboard_watch,
             set_jl_mode_line,
             get_jl_mode_line,
             save_sync_file,
@@ -6174,6 +6629,7 @@ fn main() {
             load_google_refresh_token,
             delete_google_refresh_token,
             get_dictionary_storage_info,
+            prepare_dictionary_for_upload,
             upload_db_to_drive,
             download_db_from_drive,
             get_running_processes,
@@ -6209,25 +6665,13 @@ fn main() {
             begin_lookup_region_capture,
             cancel_lookup_region_capture,
             finish_lookup_region_capture
-            ]);
-            move |invoke: tauri::ipc::Invoke| {
-                // App commands do not require an ACL manifest by default in Tauri.
-                // The external reader must never gain access to the filesystem,
-                // credentials, Anki commands or other application IPC.
-                #[cfg(feature = "private-reader")]
-                if invoke.message.webview().label() == "yatsu_reader" {
-                    invoke.resolver.reject("Native commands are disabled in the external reader");
-                    return true;
-                }
-                handler(invoke)
-            }
-        })
+        ])
         .setup(|app| {
-            #[cfg(feature = "private-reader")]
-            app.manage(yatsu::YatsuState::default());
             start_diagnostics_logger(app.handle().clone());
             app.manage(ai_assistant::AiState::default());
             ai_assistant::start_idle_reaper(app.handle().clone());
+            app.manage(hari::HariState::default());
+            hari::start_watcher(app.handle().clone());
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -6270,6 +6714,17 @@ fn main() {
                         tauri::WindowEvent::Destroyed => {
                             if let Some(window) = app_handle.get_webview_window("jl_mode") {
                                 let _ = window.close();
+                            }
+                        }
+
+                        // Minimized: WebView2 throttles an invisible page. Any
+                        // way back on screen (restore, focus) makes it visible.
+                        #[cfg(target_os = "windows")]
+                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true) => {
+                            if let Some(webview) = app_handle.get_webview_window("main") {
+                                let minimized = webview.is_minimized().unwrap_or(false);
+                                let hidden = !webview.is_visible().unwrap_or(true);
+                                webview_recovery::set_visible(&webview, !minimized && !hidden);
                             }
                         }
 

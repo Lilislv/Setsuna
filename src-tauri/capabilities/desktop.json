@@ -9,8 +9,7 @@
     "main",
     "jl_mode",
     "jl_lookup",
-    "lookup_*",
-    "yatsu_lookup"
+    "lookup_*"
   ],
   "permissions": [
     "core:default",

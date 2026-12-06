@@ -5,8 +5,7 @@
   "windows": [
     "main",
     "jl_mode",
-    "lookup_*",
-    "yatsu_lookup"
+    "lookup_*"
   ],
   "permissions": [
     "core:default",

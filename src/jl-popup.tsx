@@ -47,6 +47,8 @@ function JlPopup() {
         void loadCustomFont(settings);
     }, [settings]);
 
+    const [shown, setShown] = useState(false);
+    const refreshPayloadRef = useRef<() => void>(() => {});
     useEffect(() => {
         let unlisten: (() => void) | undefined;
         const applyPayload = (payload: any) => {
@@ -64,26 +66,43 @@ function JlPopup() {
                 .then(applyPayload)
                 .catch((error) => setLoadError(String(error)));
         };
-        listen<any>("jl_lookup_result", (event) => applyPayload(event.payload)).then((fn) => { unlisten = fn; });
+        refreshPayloadRef.current = refreshPayload;
+        let unlistenHidden: (() => void) | undefined;
+        listen<any>("jl_lookup_result", (event) => {
+            applyPayload(event.payload);
+            setShown(true);
+        }).then((fn) => { unlisten = fn; });
+        listen("jl_lookup_hidden", () => setShown(false)).then((fn) => { unlistenHidden = fn; });
         refreshPayload();
-        const payloadTimer = window.setInterval(refreshPayload, 400);
-        const timer = window.setInterval(() => {
-            const raw = localStorage.getItem(SETTINGS_KEY) || "{}";
-            if (raw === settingsRawRef.current) return;
-            settingsRawRef.current = raw;
-            setSettings(readSettings());
-        }, 800);
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") void invoke("hide_jl_lookup_window");
         };
         window.addEventListener("keydown", onKeyDown);
         return () => {
             unlisten?.();
-            window.clearInterval(payloadTimer);
-            window.clearInterval(timer);
+            unlistenHidden?.();
             window.removeEventListener("keydown", onKeyDown);
         };
     }, []);
+
+    // This window lives hidden from startup; it polls only while it is shown
+    // (the payload poll is a fallback for a missed "jl_lookup_result").
+    useEffect(() => {
+        if (!shown) return;
+        const syncSettings = () => {
+            const raw = localStorage.getItem(SETTINGS_KEY) || "{}";
+            if (raw === settingsRawRef.current) return;
+            settingsRawRef.current = raw;
+            setSettings(readSettings());
+        };
+        syncSettings();
+        const payloadTimer = window.setInterval(() => refreshPayloadRef.current(), 400);
+        const timer = window.setInterval(syncSettings, 800);
+        return () => {
+            window.clearInterval(payloadTimer);
+            window.clearInterval(timer);
+        };
+    }, [shown]);
 
     // The window is sized to the article: measure the rendered content and let
     // the backend resize (and re-place) the window, up to its maximum height.

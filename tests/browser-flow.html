@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Setsuna Flow harness</title>
+<style>html, body { background: #2b3a4a; }</style>
+<script>
+// Browser-only harness for the Flow window (src/jl-window.tsx): a minimal
+// stand-in for the Tauri bridge. Commands resolve to window.__mockInvoke[cmd];
+// window.__invokeLog keeps [cmd, args]. window.__emit(event, payload) fires
+// a Tauri event at the page.
+(function () {
+    let nextId = 1;
+    const listeners = {};
+    window.__mockInvoke = {
+        get_jl_mode_line: "今日は学校に行きました。新しい単語を読むのは楽しい。",
+        get_flow_timer_state: true,
+        is_jl_mode_window_open: true,
+        scan_cursor: ({ sentence, cursor }) => {
+            const word = Array.from(sentence).slice(cursor, cursor + 2).join("");
+            return { entries: [{ term: word, reading: "", dict_name: "JMdict", definitions: ["test"], tags: "", score: 1, sequence: 1 }], word, match_start: cursor, match_len: 2 };
+        },
+        set_flow_collapsed: ({ collapsed }) => Boolean(collapsed),
+    };
+    window.__invokeLog = [];
+    window.__emit = (event, payload) => (listeners[event] || []).forEach((id) => window[`_${id}`]?.({ event, payload, id: 0 }));
+    window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "jl_mode" }, currentWebview: { label: "jl_mode", windowLabel: "jl_mode" } },
+        transformCallback(cb, once) {
+            const id = nextId++;
+            window[`_${id}`] = (...args) => { if (once) delete window[`_${id}`]; return cb && cb(...args); };
+            return id;
+        },
+        unregisterCallback(id) { delete window[`_${id}`]; },
+        convertFileSrc(path) { return path; },
+        async invoke(cmd, args) {
+            window.__invokeLog.push([cmd, args]);
+            if (cmd === "plugin:event|listen") {
+                (listeners[args.event] = listeners[args.event] || []).push(args.handler);
+                return nextId++;
+            }
+            if (cmd.startsWith("plugin:")) return null;
+            const mock = window.__mockInvoke[cmd];
+            if (typeof mock === "function") return mock(args);
+            return mock === undefined ? null : mock;
+        },
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+})();
+</script>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="/src/jl-window.tsx"></script>
+</body>
+</html>

@@ -1278,16 +1278,21 @@ export const MobileLayout = ({
         if (!settings.gdriveRefreshToken) return;
         setDriveBusy(true);
         setDriveStatus(isEn ? 'Uploading dictionary.db...' : 'Загружаю dictionary.db...');
+        let accessTokenForCleanup = '';
+        let createdFileId = '';
         try {
             const token = await getAccessToken(settings.gdriveRefreshToken);
-            const local = localDictionary || await invoke<MobileDictionaryStorage>('get_dictionary_storage_info');
+            accessTokenForCleanup = token;
+            const local = await invoke<MobileDictionaryStorage>('prepare_dictionary_for_upload');
+            setLocalDictionary(local);
             const available = driveQuota ? bytesAvailableInDrive(driveQuota) : null;
-            const replacedSize = Number(driveDictionary?.size || 0);
+            const info = await getDictDriveInfo(token);
+            const replacedSize = Number(info?.size || driveDictionary?.size || 0);
             if (available != null && available + replacedSize < local.size + Math.max(32 * 1024 * 1024, local.size * 0.02)) {
                 throw new Error(isEn ? 'Not enough free space in Google Drive.' : 'В Google Drive недостаточно свободного места.');
             }
-            const info = await getDictDriveInfo(token);
             const fileId = info?.id || await createDictFileMetadata(token);
+            if (!info?.id) createdFileId = fileId;
             const sessionUrl = await startDictionaryResumableUpload(token, fileId, local.size);
             setDriveTransfer({
                 operation: 'upload',
@@ -1302,10 +1307,14 @@ export const MobileLayout = ({
                 url: sessionUrl,
                 token,
             });
+            createdFileId = '';
             setDriveTransfer((current) => (current ? { ...current, phase: 'done', percent: 100, transferred: current.total || current.transferred } : current));
             setDriveStatus(isEn ? 'Dictionaries saved to Google Drive.' : 'Словари сохранены в Google Drive.');
             await refreshDriveOverview(true);
         } catch (error: any) {
+            if (createdFileId && accessTokenForCleanup) {
+                await deleteDriveFile(accessTokenForCleanup, createdFileId).catch(() => undefined);
+            }
             setDriveStatus(error?.message || String(error));
         } finally {
             setDriveBusy(false);

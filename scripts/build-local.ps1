@@ -1,15 +1,15 @@
 $ErrorActionPreference = 'Stop'
-# Local previews keep the public version number. The app adds a Local label.
-$previousReader = $env:VITE_PRIVATE_READER
+# Local desktop NSIS build using the current release version number.
 $previousJobs = $env:CARGO_BUILD_JOBS
+$previousCodegen = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 try {
-    $env:VITE_PRIVATE_READER = '1'
     $env:CARGO_BUILD_JOBS = '1'
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '2'
     node scripts/verify-release.mjs
     if ($LASTEXITCODE -ne 0) { throw 'Version verification failed' }
-    npm run tauri -- build --features private-reader --bundles nsis
+    npm run tauri -- build --bundles nsis -- --bin Setsuna
     if ($LASTEXITCODE -ne 0) { throw 'Local build failed' }
 } finally {
-    $env:VITE_PRIVATE_READER = $previousReader
     $env:CARGO_BUILD_JOBS = $previousJobs
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $previousCodegen
 }

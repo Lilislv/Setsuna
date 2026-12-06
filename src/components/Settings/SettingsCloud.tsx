@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -39,12 +40,13 @@ const PICKER_STATUS_COLORS: Record<string, string> = {
 };
 
 /** Searchable list of tabs with select-all / none, used for backup and restore. */
-function DriveTabPicker({ title, tabs, selected, onChange, labels }: {
+function DriveTabPicker({ title, tabs, selected, onChange, labels, alwaysShowSearch = false }: {
     title: string;
     tabs: PickerTab[];
     selected: Record<string, boolean>;
     onChange: (next: Record<string, boolean>) => void;
     labels: { selectAll: string; selectNone: string; searchTabs: string; nothingFound: string; archived: string; lines: (count: number) => string; pickerCount: (selected: number, total: number) => string };
+    alwaysShowSearch?: boolean;
 }) {
     const [query, setQuery] = useState('');
     const normalized = query.trim().toLowerCase();
@@ -64,7 +66,7 @@ function DriveTabPicker({ title, tabs, selected, onChange, labels }: {
                     <span className="drive-picker-count">{labels.pickerCount(selectedCount, tabs.length)}</span>
                 </div>
                 <div className="drive-picker-actions">
-                    {tabs.length > 8 && (
+                    {(alwaysShowSearch || tabs.length > 8) && (
                         <input
                             className="drive-picker-search"
                             value={query}
@@ -126,6 +128,7 @@ interface DriveTransferProgress {
     transferred: number;
     total: number;
     percent: number;
+    phase?: string;
 }
 
 const text = {
@@ -155,8 +158,13 @@ const text = {
         archiveHint: 'Показаны все найденные бэкапы, включая созданные старыми версиями Setsuna.',
         noBackups: 'Бэкапов пока нет.',
         inspect: 'Открыть',
+        openingBackup: 'Открываю…',
         delete: 'Удалить',
         restore: 'Восстановить выбранное',
+        restoreModalEyebrow: 'GOOGLE DRIVE · ВОССТАНОВЛЕНИЕ',
+        restoreModalHint: 'Выберите настройки и вкладки, которые нужно загрузить из этой резервной копии. Существующие вкладки с тем же ID будут обновлены, остальные останутся на месте.',
+        nothingSelected: 'Ничего не выбрано',
+        cancel: 'Отмена',
         close: 'Закрыть',
         legacy: 'Старый формат',
         dictionary: 'База словарей',
@@ -179,10 +187,16 @@ const text = {
         statusReady: 'Данные Drive обновлены.',
         statusBackupCreated: 'Бэкап добавлен в архив.',
         statusRestored: 'Выбранные данные восстановлены.',
+        statusDictionaryUploaded: 'База словарей загружена в Google Drive.',
+        statusDictionaryRestored: 'База словарей скачана из Google Drive и применена.',
         statusDeleted: 'Бэкап удалён.',
         notEnoughCloud: 'В Google Drive недостаточно свободного места для этой операции.',
         notEnoughLocal: 'На компьютере недостаточно свободного места для восстановления базы.',
         confirmDelete: 'Удалить этот бэкап без возможности восстановления?',
+        phasePreparing: 'Подготовка базы словарей…',
+        phaseConnecting: 'Подключение к Google Drive…',
+        phaseRetrying: 'Повторное подключение к Google Drive…',
+        phaseValidating: 'Проверка и установка базы словарей…',
     },
     en: {
         privateStorage: 'Private Setsuna backups',
@@ -210,8 +224,13 @@ const text = {
         archiveHint: 'Every Setsuna backup is listed, including backups made by older versions.',
         noBackups: 'No backups yet.',
         inspect: 'Open',
+        openingBackup: 'Opening…',
         delete: 'Delete',
         restore: 'Restore selected',
+        restoreModalEyebrow: 'GOOGLE DRIVE · RESTORE',
+        restoreModalHint: 'Choose which settings and tabs to load from this backup. Existing tabs with the same ID will be updated; others stay untouched.',
+        nothingSelected: 'Nothing selected',
+        cancel: 'Cancel',
         close: 'Close',
         legacy: 'Legacy format',
         dictionary: 'Dictionary database',
@@ -234,10 +253,16 @@ const text = {
         statusReady: 'Drive data refreshed.',
         statusBackupCreated: 'Backup added to the archive.',
         statusRestored: 'Selected data restored.',
+        statusDictionaryUploaded: 'Dictionary database uploaded to Google Drive.',
+        statusDictionaryRestored: 'Dictionary database downloaded and applied.',
         statusDeleted: 'Backup deleted.',
         notEnoughCloud: 'Google Drive does not have enough free storage for this operation.',
         notEnoughLocal: 'This computer does not have enough free space to restore the database.',
         confirmDelete: 'Permanently delete this backup?',
+        phasePreparing: 'Preparing dictionary database…',
+        phaseConnecting: 'Connecting to Google Drive…',
+        phaseRetrying: 'Reconnecting to Google Drive…',
+        phaseValidating: 'Checking and installing dictionary database…',
     },
 };
 
@@ -294,8 +319,36 @@ export default function SettingsCloud({
     const [selectedTabs, setSelectedTabs] = useState<Record<string, boolean>>({});
     const [openedBackup, setOpenedBackup] = useState<any | null>(null);
     const [openedBackupFile, setOpenedBackupFile] = useState<DriveFileInfo | null>(null);
+    const [openingBackupId, setOpeningBackupId] = useState<string | null>(null);
     const [restoreSettings, setRestoreSettings] = useState(false);
     const [restoreTabs, setRestoreTabs] = useState<Record<string, boolean>>({});
+    const [statusError, setStatusError] = useState(false);
+    const restoreBackdropPressRef = useRef(false);
+
+    const setInfoStatus = useCallback((message: string) => {
+        setStatusError(false);
+        setStatus(message);
+    }, []);
+    const setErrorStatus = useCallback((error: unknown) => {
+        setStatusError(true);
+        const msg = (error as any)?.message || String(error);
+        setStatus(msg);
+    }, []);
+
+    useEffect(() => {
+        if (!openedBackup) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!busy) {
+                setOpenedBackup(null);
+                setOpenedBackupFile(null);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
+    }, [openedBackup, busy]);
 
     useEffect(() => {
         setSelectedTabs((previous) => {
@@ -319,7 +372,7 @@ export default function SettingsCloud({
                 }
                 if (!cancelled) setRefreshToken(token || '');
             } catch (error: any) {
-                if (!cancelled) setStatus(error?.message || String(error));
+                if (!cancelled) setErrorStatus(error);
             } finally {
                 if (!cancelled) setInitializing(false);
             }
@@ -349,7 +402,7 @@ export default function SettingsCloud({
         return getAccessToken(refreshToken);
     }, [refreshToken, t.disconnected]);
 
-    const refreshDriveData = useCallback(async (providedAccessToken?: string) => {
+    const refreshDriveData = useCallback(async (providedAccessToken?: string, statusMessage?: string) => {
         if (!refreshToken && !providedAccessToken) return;
         setBusy(true);
         try {
@@ -364,13 +417,13 @@ export default function SettingsCloud({
             setBackups(nextBackups);
             setDictionaryCloud(nextDictionary);
             setDictionaryLocal(nextLocal);
-            setStatus(t.statusReady);
+            setInfoStatus(statusMessage || t.statusReady);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
-    }, [accessToken, refreshToken, t.statusReady]);
+    }, [accessToken, refreshToken, setErrorStatus, setInfoStatus, t.statusReady]);
 
     useEffect(() => {
         if (isOpen && refreshToken) void refreshDriveData();
@@ -379,7 +432,7 @@ export default function SettingsCloud({
     const startAuthorization = async () => {
         if (busy) return;
         setBusy(true);
-        setStatus(t.opening);
+        setInfoStatus(t.opening);
         try {
             assertGoogleOAuthConfigured();
             setAuthUrl('');
@@ -393,9 +446,9 @@ export default function SettingsCloud({
             const url = getAuthUrl(server.redirect_uri, pkce);
             setAuthUrl(url);
             await openUrl(url);
-            setStatus(t.waiting);
+            setInfoStatus(t.waiting);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
@@ -421,7 +474,7 @@ export default function SettingsCloud({
             pkceRef.current = null;
             await refreshDriveData(tokenData.access_token);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
@@ -437,9 +490,10 @@ export default function SettingsCloud({
             setBackups([]);
             setDictionaryCloud(null);
             setOpenedBackup(null);
-            setStatus(t.disconnected);
+            setOpenedBackupFile(null);
+            setInfoStatus(t.disconnected);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
@@ -464,10 +518,9 @@ export default function SettingsCloud({
             const currentQuota = quota || await getDriveQuota(token);
             if (!hasDriveSpace(currentQuota, size)) throw new Error(t.notEnoughCloud);
             await uploadToDrive(token, payload);
-            setStatus(t.statusBackupCreated);
-            await refreshDriveData(token);
+            await refreshDriveData(token, t.statusBackupCreated);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
@@ -475,6 +528,7 @@ export default function SettingsCloud({
 
     const openBackup = async (file: DriveFileInfo) => {
         setBusy(true);
+        setOpeningBackupId(file.id);
         try {
             const token = await accessToken();
             const data = await downloadFromDrive(token, file.id);
@@ -491,9 +545,11 @@ export default function SettingsCloud({
             setRestoreSettings(Boolean(normalized.settings));
             setOpenedBackup(normalized);
             setOpenedBackupFile(file);
+            setStatusError(false);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
+            setOpeningBackupId(null);
             setBusy(false);
         }
     };
@@ -537,9 +593,9 @@ export default function SettingsCloud({
             }
             setOpenedBackup(null);
             setOpenedBackupFile(null);
-            setStatus(t.statusRestored);
+            setInfoStatus(t.statusRestored);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
@@ -552,10 +608,13 @@ export default function SettingsCloud({
             const token = await accessToken();
             await deleteDriveFile(token, file.id);
             setBackups((current) => current.filter((backup) => backup.id !== file.id));
-            if (openedBackupFile?.id === file.id) setOpenedBackup(null);
-            setStatus(t.statusDeleted);
+            if (openedBackupFile?.id === file.id) {
+                setOpenedBackup(null);
+                setOpenedBackupFile(null);
+            }
+            setInfoStatus(t.statusDeleted);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
             setBusy(false);
         }
@@ -564,57 +623,84 @@ export default function SettingsCloud({
     const uploadDictionary = async () => {
         if (!dictionaryLocal || !dictionaryAcknowledged) return;
         setBusy(true);
-        setTransfer({ operation: 'upload', transferred: 0, total: dictionaryLocal.size, percent: 0 });
+        setStatusError(false);
+        setTransfer({ operation: 'upload', transferred: 0, total: dictionaryLocal.size, percent: 0, phase: 'preparing' });
         let accessTokenForCleanup = '';
         let newFileId = '';
         try {
             const token = await accessToken();
             accessTokenForCleanup = token;
-            const currentQuota = quota || await getDriveQuota(token);
-            if (!hasDriveSpace(currentQuota, dictionaryLocal.size)) throw new Error(t.notEnoughCloud);
-            const fileId = dictionaryCloud?.id || await createDictFileMetadata(token);
-            if (!dictionaryCloud?.id) newFileId = fileId;
-            const sessionUrl = await startDictionaryResumableUpload(token, fileId, dictionaryLocal.size);
+            // Checkpoint SQLite WAL *before* initiating the resumable session so
+            // X-Upload-Content-Length matches the exact post-checkpoint file size.
+            const prepared = await invoke<DictionaryStorageInfo>('prepare_dictionary_for_upload');
+            setDictionaryLocal(prepared);
+            if (!prepared.size) {
+                throw new Error(settings.appLanguage === 'en' ? 'Local dictionary database is empty.' : 'Локальная база словарей пуста.');
+            }
+            const [currentQuota, latestCloud] = await Promise.all([
+                getDriveQuota(token),
+                getDictDriveInfo(token),
+            ]);
+            setQuota(currentQuota);
+            const replacedBytes = Number(latestCloud?.size || 0);
+            if (!hasDriveSpace(currentQuota, prepared.size, replacedBytes)) throw new Error(t.notEnoughCloud);
+            const fileId = latestCloud?.id || await createDictFileMetadata(token);
+            if (!latestCloud?.id) newFileId = fileId;
+            setTransfer({ operation: 'upload', transferred: 0, total: prepared.size, percent: 0, phase: 'connecting' });
+            const sessionUrl = await startDictionaryResumableUpload(token, fileId, prepared.size);
             await invoke('upload_db_to_drive', { url: sessionUrl, token });
             newFileId = '';
-            setStatus(t.statusReady);
-            setDictionaryCloud(await getDictDriveInfo(token));
-            setQuota(await getDriveQuota(token));
+            setInfoStatus(t.statusDictionaryUploaded);
+            const [nextCloud, nextQuota] = await Promise.all([getDictDriveInfo(token), getDriveQuota(token)]);
+            setDictionaryCloud(nextCloud);
+            setQuota(nextQuota);
         } catch (error: any) {
             if (newFileId && accessTokenForCleanup) {
                 await deleteDriveFile(accessTokenForCleanup, newFileId).catch(() => undefined);
             }
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
+            setTransfer(null);
             setBusy(false);
         }
     };
 
     const restoreDictionary = async () => {
         if (!dictionaryCloud?.id) return;
-        const expectedSize = Number(dictionaryCloud.size || 0);
-        if (expectedSize && dictionaryLocal?.availableBytes != null) {
-            const margin = Math.max(32 * 1024 * 1024, Math.ceil(expectedSize * 0.02));
-            if (dictionaryLocal.availableBytes < expectedSize + margin) {
-                setStatus(t.notEnoughLocal);
-                return;
-            }
-        }
         setBusy(true);
-        setTransfer({ operation: 'download', transferred: 0, total: expectedSize, percent: 0 });
+        setStatusError(false);
+        setTransfer({ operation: 'download', transferred: 0, total: Number(dictionaryCloud.size || 0), percent: 0, phase: 'connecting' });
         try {
             const token = await accessToken();
+            const [latestCloud, localInfo] = await Promise.all([
+                getDictDriveInfo(token),
+                invoke<DictionaryStorageInfo>('get_dictionary_storage_info'),
+            ]);
+            setDictionaryCloud(latestCloud);
+            setDictionaryLocal(localInfo);
+            const expectedSize = Number(latestCloud?.size || 0);
+            if (!latestCloud?.id || expectedSize <= 0) {
+                throw new Error(settings.appLanguage === 'en' ? 'No dictionary database found in Google Drive.' : 'В Google Drive нет базы словарей.');
+            }
+            if (localInfo?.availableBytes != null) {
+                const margin = Math.max(32 * 1024 * 1024, Math.ceil(expectedSize * 0.02));
+                if (localInfo.availableBytes < expectedSize + margin) {
+                    throw new Error(t.notEnoughLocal);
+                }
+            }
+            setTransfer({ operation: 'download', transferred: 0, total: expectedSize, percent: 0, phase: 'connecting' });
             await invoke('download_db_from_drive', {
-                url: `https://www.googleapis.com/drive/v3/files/${dictionaryCloud.id}?alt=media`,
+                url: `https://www.googleapis.com/drive/v3/files/${latestCloud.id}?alt=media`,
                 token,
-                expectedSize: expectedSize || null,
+                expectedSize,
             });
             await syncDictionaries();
             setDictionaryLocal(await invoke<DictionaryStorageInfo>('get_dictionary_storage_info'));
-            setStatus(t.statusRestored);
+            setInfoStatus(t.statusDictionaryRestored);
         } catch (error: any) {
-            setStatus(error?.message || String(error));
+            setErrorStatus(error);
         } finally {
+            setTransfer(null);
             setBusy(false);
         }
     };
@@ -623,6 +709,20 @@ export default function SettingsCloud({
         () => tabs.filter((tab) => selectedTabs[String(tab.id)]).length,
         [tabs, selectedTabs],
     );
+    const openedBackupTabList: PickerTab[] = openedBackup?.tabs || [];
+    const selectedRestoreTabCount = useMemo(
+        () => openedBackupTabList.filter((tab) => restoreTabs[String(tab.id)]).length,
+        [openedBackupTabList, restoreTabs],
+    );
+    const hasCloudDictionary = Boolean(dictionaryCloud?.id && Number(dictionaryCloud.size || 0) > 0);
+    const transferLabel = (() => {
+        if (!transfer) return '';
+        if (transfer.phase === 'preparing') return t.phasePreparing;
+        if (transfer.phase === 'connecting') return t.phaseConnecting;
+        if (transfer.phase === 'retrying') return t.phaseRetrying;
+        if (transfer.phase === 'validating') return t.phaseValidating;
+        return transfer.operation === 'upload' ? t.uploadDictionary : t.restoreDictionary;
+    })();
     const driveAvailable = quota ? bytesAvailableInDrive(quota) : null;
     const quotaPercent = quota?.limit
         ? Math.min(100, Number(quota.usage || 0) / Number(quota.limit) * 100)
@@ -691,41 +791,116 @@ export default function SettingsCloud({
                             {backups.map((backup) => (
                                 <div className={`drive-backup-row ${openedBackupFile?.id === backup.id ? 'is-selected' : ''}`} key={backup.id}>
                                     <div><strong>{new Date(backup.createdTime || backup.modifiedTime || Date.now()).toLocaleString()}</strong><span>{formatBytes(backup.size)} · {backup.appProperties?.platform || (backup.name.startsWith('txthk_backup_') ? t.legacy : 'Setsuna')}</span></div>
-                                    <div className="drive-row-actions"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void openBackup(backup)}>{t.inspect}</button><button type="button" className="drive-icon-danger" disabled={busy} onClick={() => void deleteBackup(backup)} title={t.delete} aria-label={t.delete}>×</button></div>
+                                    <div className="drive-row-actions"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void openBackup(backup)}>{openingBackupId === backup.id ? t.openingBackup : t.inspect}</button><button type="button" className="drive-icon-danger" disabled={busy} onClick={() => void deleteBackup(backup)} title={t.delete} aria-label={t.delete}>×</button></div>
                                 </div>
                             ))}
                         </div>
-                        {openedBackup && (
-                            <div className="drive-restore-panel">
-                                <div className="drive-restore-title"><strong>{openedBackupFile?.name}</strong><button type="button" onClick={() => setOpenedBackup(null)} aria-label={t.close}>×</button></div>
-                                {openedBackup.settings && (
-                                    <label className={`drive-settings-toggle${restoreSettings ? ' is-checked' : ''}`}>
-                                        <input type="checkbox" checked={restoreSettings} onChange={(event) => setRestoreSettings(event.target.checked)} />
-                                        <span><strong>{t.settings}</strong><small>{t.settingsHint}</small></span>
-                                    </label>
-                                )}
-                                {(openedBackup.tabs || []).length > 0 && (
-                                    <DriveTabPicker title={t.tabs} tabs={openedBackup.tabs || []} selected={restoreTabs} onChange={setRestoreTabs} labels={{ selectAll: t.selectAll, selectNone: t.selectNone, searchTabs: t.searchTabs, nothingFound: t.nothingFound, archived: t.archived, lines: t.lines, pickerCount: t.pickerCount }} />
-                                )}
-                                <button type="button" className="btn-primary" disabled={busy} onClick={() => void restoreOpenedBackup()}>{t.restore}</button>
-                            </div>
-                        )}
                     </section>
 
                     <section id="cloud-dict" className="drive-section drive-dictionary-section">
                         <div className="drive-section-heading"><div><h3>{t.dictionary}</h3><p>{t.dictionaryWarning}</p></div></div>
                         <div className="drive-storage-comparison">
                             <div><span>{t.local}</span><strong>{formatBytes(dictionaryLocal?.size)}</strong><small>{dictionaryLocal?.availableBytes != null ? `${formatBytes(dictionaryLocal.availableBytes)} ${t.available}` : '—'}</small></div>
-                            <div><span>{t.cloud}</span><strong>{dictionaryCloud ? formatBytes(dictionaryCloud.size) : t.notFound}</strong><small>{dictionaryCloud?.modifiedTime ? new Date(dictionaryCloud.modifiedTime).toLocaleString() : '—'}</small></div>
+                            <div><span>{t.cloud}</span><strong>{hasCloudDictionary ? formatBytes(dictionaryCloud?.size) : t.notFound}</strong><small>{hasCloudDictionary && dictionaryCloud?.modifiedTime ? new Date(dictionaryCloud.modifiedTime).toLocaleString() : '—'}</small></div>
                         </div>
                         <label className="drive-warning-check"><input type="checkbox" checked={dictionaryAcknowledged} onChange={(event) => setDictionaryAcknowledged(event.target.checked)} /><span>{t.acknowledge}</span></label>
-                        {transfer && busy && <div className="drive-transfer"><div><span>{transfer.operation === 'upload' ? t.uploadDictionary : t.restoreDictionary}</span><strong>{transfer.percent}%</strong></div><div className="drive-transfer-track"><span style={{ width: `${transfer.percent}%` }} /></div><small>{formatBytes(transfer.transferred)} / {formatBytes(transfer.total)}</small></div>}
-                        <div className="drive-dictionary-actions"><button type="button" className="btn-primary" disabled={busy || !dictionaryAcknowledged || !dictionaryLocal?.size} onClick={() => void uploadDictionary()}>{t.uploadDictionary}</button><button type="button" className="btn-secondary" disabled={busy || !dictionaryCloud} onClick={() => void restoreDictionary()}>{t.restoreDictionary}</button></div>
+                        {transfer && busy && <div className="drive-transfer"><div><span>{transferLabel}</span><strong>{Math.round(transfer.percent)}%</strong></div><div className="drive-transfer-track"><span style={{ width: `${Math.max(0, Math.min(100, transfer.percent))}%` }} /></div><small>{formatBytes(transfer.transferred)} / {formatBytes(transfer.total)}</small></div>}
+                        <div className="drive-dictionary-actions"><button type="button" className="btn-primary" disabled={busy || !dictionaryAcknowledged || !dictionaryLocal?.size} onClick={() => void uploadDictionary()}>{t.uploadDictionary}</button><button type="button" className="btn-secondary" disabled={busy || !hasCloudDictionary} onClick={() => void restoreDictionary()}>{t.restoreDictionary}</button></div>
                     </section>
                 </>
             )}
 
-            {status && <div className="drive-message" role="status">{status}</div>}
+            {status && <div className={`drive-message${statusError ? ' is-error' : ''}`} role="status">{status}</div>}
+
+            {openedBackup && createPortal(
+                <div
+                    className="drive-restore-overlay"
+                    onMouseDown={(event) => { restoreBackdropPressRef.current = event.target === event.currentTarget; }}
+                    onClick={(event) => {
+                        if (restoreBackdropPressRef.current && event.target === event.currentTarget && !busy) {
+                            setOpenedBackup(null);
+                            setOpenedBackupFile(null);
+                        }
+                        restoreBackdropPressRef.current = false;
+                    }}
+                >
+                    <div className="drive-restore-modal" role="dialog" aria-modal="true" aria-label={t.restore}>
+                        <header className="drive-restore-modal-head">
+                            <div className="drive-restore-modal-heading">
+                                <p className="drive-restore-modal-eyebrow">{t.restoreModalEyebrow}</p>
+                                <h2>
+                                    {openedBackupFile
+                                        ? new Date(openedBackupFile.createdTime || openedBackupFile.modifiedTime || Date.now()).toLocaleString()
+                                        : t.restore}
+                                    {openedBackupFile?.size && (
+                                        <span className="drive-restore-modal-size">{formatBytes(openedBackupFile.size)}</span>
+                                    )}
+                                </h2>
+                                <p className="drive-restore-modal-subtitle" title={openedBackupFile?.name}>{openedBackupFile?.name}</p>
+                            </div>
+                            <button
+                                type="button"
+                                className="drive-restore-modal-close"
+                                disabled={busy}
+                                onClick={() => { setOpenedBackup(null); setOpenedBackupFile(null); }}
+                                aria-label={t.close}
+                            >
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                            </button>
+                        </header>
+
+                        <div className="drive-restore-modal-body">
+                            <p className="drive-restore-modal-hint">{t.restoreModalHint}</p>
+                            {openedBackup.settings && (
+                                <label className={`drive-settings-toggle${restoreSettings ? ' is-checked' : ''}`}>
+                                    <input type="checkbox" checked={restoreSettings} onChange={(event) => setRestoreSettings(event.target.checked)} />
+                                    <span><strong>{t.settings}</strong><small>{t.settingsHint}</small></span>
+                                </label>
+                            )}
+                            {openedBackupTabList.length > 0 && (
+                                <DriveTabPicker
+                                    title={t.tabs}
+                                    tabs={openedBackupTabList}
+                                    selected={restoreTabs}
+                                    onChange={setRestoreTabs}
+                                    alwaysShowSearch={openedBackupTabList.length > 4}
+                                    labels={{ selectAll: t.selectAll, selectNone: t.selectNone, searchTabs: t.searchTabs, nothingFound: t.nothingFound, archived: t.archived, lines: t.lines, pickerCount: t.pickerCount }}
+                                />
+                            )}
+                        </div>
+
+                        <footer className="drive-restore-modal-foot">
+                            <span className="drive-restore-modal-summary">
+                                {!restoreSettings && selectedRestoreTabCount === 0
+                                    ? t.nothingSelected
+                                    : [
+                                        restoreSettings ? t.settings : null,
+                                        selectedRestoreTabCount > 0 ? t.selectedTabs(selectedRestoreTabCount) : null,
+                                    ].filter(Boolean).join(' · ')}
+                            </span>
+                            <div className="drive-restore-modal-actions">
+                                <button
+                                    type="button"
+                                    className="btn-secondary"
+                                    disabled={busy}
+                                    onClick={() => { setOpenedBackup(null); setOpenedBackupFile(null); }}
+                                >
+                                    {t.cancel}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn-primary"
+                                    disabled={busy || (!restoreSettings && selectedRestoreTabCount === 0)}
+                                    onClick={() => void restoreOpenedBackup()}
+                                >
+                                    {t.restore}
+                                </button>
+                            </div>
+                        </footer>
+                    </div>
+                </div>,
+                document.body,
+            )}
         </div>
     );
 }

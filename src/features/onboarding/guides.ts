@@ -2,6 +2,7 @@ import type { OnboardingMode } from "./onboardingStore";
 import { playerTips, readerTips } from "./readerTips";
 import { mobileModeGuide, mobileModeTips } from "./mobileGuides";
 import { isMobilePlatform } from "../../utils/platform";
+import { isTouchModeActive } from "../../utils/touchMode";
 
 // Texts for the mode introductions and button tips. Written for someone who has
 // never used a texthooker: no jargon without an explanation next to it.
@@ -186,8 +187,17 @@ export const ONBOARDING_SAMPLE_LINES: readonly string[] = [
     "We'll be together for all eternity.",
 ];
 
-export const modeGuide = (mode: OnboardingMode, language: string): ModeGuide =>
-    isMobilePlatform() ? mobileModeGuide(mode, language) : MODE_GUIDES[mode][language === "en" ? "en" : "ru"];
+// Desktop touch mode has no Shift key to hold: the lookup point says "tap".
+const touchLookupPoint = (language: string) => language === "en"
+    ? "Tap a word with your finger: the dictionary opens from the bottom. One button adds the word to Anki."
+    : "Нажми пальцем на слово: снизу откроется словарь. Из него слово добавляется в Anki одной кнопкой.";
+
+export const modeGuide = (mode: OnboardingMode, language: string): ModeGuide => {
+    if (isMobilePlatform()) return mobileModeGuide(mode, language);
+    const guide = MODE_GUIDES[mode][language === "en" ? "en" : "ru"];
+    if (!isTouchModeActive()) return guide;
+    return { ...guide, points: guide.points.map((point) => (point.includes("Shift") ? touchLookupPoint(language) : point)) };
+};
 
 export const modeTips = (mode: OnboardingMode, language: string): CoachStep[] =>
     isMobilePlatform() ? mobileModeTips(mode, language)

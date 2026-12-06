@@ -1,0 +1,99 @@
+/* ---- Desktop touch mode (html[data-touch], see utils/touchMode.ts) ---- */
+
+/* Esc-menu button for workspaces without one on screen. */
+.touch-menu-btn {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 900;
+    width: 48px;
+    height: 48px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    border: 1px solid var(--border-main);
+    background: color-mix(in srgb, var(--bg-panel) 88%, transparent);
+    color: var(--text-main);
+    box-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(10px);
+    cursor: pointer;
+    opacity: 0.85;
+    touch-action: manipulation;
+    animation: motion-fade-in 200ms var(--ease-fluid, ease) both;
+}
+.touch-menu-btn:active { transform: scale(0.94); opacity: 1; }
+
+/* "No entry" notice after a tap (the phone shows it in its own toast). */
+.touch-lookup-notice {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    z-index: 10002;
+    translate: -50% 0;
+    max-width: min(560px, calc(100vw - 32px));
+    padding: 10px 16px;
+    border-radius: 14px;
+    border: 1px solid var(--border-main);
+    background: var(--bg-panel);
+    color: var(--text-main);
+    font-size: 14px;
+    line-height: 1.4;
+    box-shadow: 0 14px 36px -16px rgba(0, 0, 0, 0.7);
+    pointer-events: none;
+    animation: motion-fade-in 200ms var(--ease-fluid, ease) both;
+}
+
+/* The lookup sheet and its sentence card: on a laptop screen a full-width
+   sheet is too wide to read, so they stay a centred column. */
+html[data-touch] body .dict-popup.dict-mobile-sheet:not(.is-side) {
+    left: max(0px, calc(50% - 380px)) !important;
+    right: auto !important;
+    width: min(100%, 760px) !important;
+    max-height: min(58dvh, 620px) !important;
+}
+html[data-touch] .dict-mobile-context:not(.is-vertical) {
+    left: max(10px, calc(50% - 370px));
+    right: max(10px, calc(50% - 370px));
+}
+
+/* Finger-sized targets. Desktop rows are built for a mouse pointer. */
+html[data-touch] .app-menu-tab,
+html[data-touch] .tab-context-item {
+    min-height: 44px;
+}
+html[data-touch] .reader-island-tab,
+html[data-touch] .reader-island-source,
+html[data-touch] .reader-island-flow,
+html[data-touch] .reader-island-menu {
+    min-height: 40px;
+    min-width: 40px;
+}
+html[data-touch] .modern-select,
+html[data-touch] .settings-nav-item,
+html[data-touch] .settings-subnav-item {
+    min-height: 40px;
+}
+html[data-touch] input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+}
+html[data-touch] input[type="range"] {
+    min-height: 32px;
+}
+
+/* Tappable words in the text hooker: a little air between them. */
+html[data-touch] .main-content .lookup-word {
+    padding-block: 2px;
+    border-radius: 6px;
+}
+
+/* Scrolling with a finger should not select text or flash the tap colour. */
+html[data-touch] .main-content,
+html[data-touch] .epub-reader-stage,
+html[data-touch] .manga-stage {
+    -webkit-tap-highlight-color: transparent;
+}
+
+/* Line buttons (copy, edit, delete…) of the tapped line: finger-sized. */
+html[data-touch="true"] .text-line-actions { gap: 10px !important; margin-top: 8px !important; }
+html[data-touch="true"] .text-line-actions button { width: 40px !important; height: 40px !important; border-radius: 11px !important; }

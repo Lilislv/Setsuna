@@ -67,6 +67,82 @@ pub async fn import_dictionaries(
     .map_err(|e| format!("Dictionary import worker failed: {}", e))?
 }
 
+/// Imports a single unpacked SQLite dictionary pack as part of a multi-dictionary
+/// shared download without emitting standalone 1/1 progress or rebuilding indexes
+/// on every item. Call [`finish_shared_pack_import`] once after the batch ends.
+pub(crate) async fn import_shared_pack_part(
+    app: tauri::AppHandle,
+    path: PathBuf,
+    drop_indexes_now: bool,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        lower_import_thread_priority();
+        let _import_guard = DICTIONARY_IMPORT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "Dictionary import lock is poisoned".to_string())?;
+        let mut db = super::open_db(&app)?;
+        db.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("Failed to configure dictionary database: {}", e))?;
+        db.execute_batch(if cfg!(target_os = "android") {
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = FILE; PRAGMA cache_size = -16384;"
+        } else {
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = OFF;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -131072;"
+        })
+        .map_err(|e| format!("Failed to optimize dictionary database: {}", e))?;
+        if !super::core::database::has_dictionary_name_indexes(&db) {
+            super::core::database::ensure_dictionary_name_indexes(&db)?;
+        }
+        struct ImportActiveGuard;
+        impl Drop for ImportActiveGuard {
+            fn drop(&mut self) {
+                super::core::database::IMPORT_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        super::core::database::IMPORT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _import_active = ImportActiveGuard;
+        if drop_indexes_now && !cfg!(target_os = "android") {
+            drop_import_indexes(&db)?;
+        }
+        import_database(&mut db, &path.to_string_lossy())
+    })
+    .await
+    .map_err(|e| format!("Dictionary import worker failed: {}", e))?
+}
+
+/// Rebuilds secondary lookup indexes and runs `PRAGMA optimize` once after a
+/// shared dictionary download batch completes (or aborts partway through).
+pub(crate) async fn finish_shared_pack_import(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        lower_import_thread_priority();
+        let _import_guard = DICTIONARY_IMPORT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "Dictionary import lock is poisoned".to_string())?;
+        struct ImportActiveGuard;
+        impl Drop for ImportActiveGuard {
+            fn drop(&mut self) {
+                super::core::database::IMPORT_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        super::core::database::IMPORT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _import_active = ImportActiveGuard;
+        let db = super::open_db(&app)?;
+        db.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("Failed to configure dictionary database: {}", e))?;
+        let index_result = rebuild_import_indexes(&db);
+        db.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+            .ok();
+        index_result
+    })
+    .await
+    .map_err(|e| format!("Dictionary index rebuild failed: {}", e))?
+}
+
 /// Finishes schema/index work an import left undone (the app was closed while it was
 /// "Building lookup indexes..."). Before, the first lookup did this silently on a
 /// multi-GB database and every lookup looked dead for minutes. Runs once at startup

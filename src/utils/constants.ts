@@ -1,6 +1,7 @@
 import { AppSettings } from "../components/SettingsModal";
 import type { TabShare } from "./sharedReading";
 import type { BookFileExt, EpubBookNote, EpubHighlight, EpubReadingPoint } from "../features/epub/epubModel";
+import type { HariBinding, TabHookSource } from "../features/hari/hariTypes";
 
 export interface TabStats { chars: number; words: number; sentences: number; time: number; }
 export interface ReadingSpeedSample {
@@ -97,6 +98,10 @@ export interface Tab {
     speedSamples?: ReadingSpeedSample[];
     captureSource?: CaptureSourceBinding | null;
     ankiDeck?: string | null;
+    /** Contextual per-tab Hari (針) direct VN hooker binding (exe + script). */
+    hari?: HariBinding | null;
+    /** Last hook source used on this tab — shown in the top bar instead of a global primary WS. */
+    lastHookSource?: TabHookSource | null;
     mode?: 'text' | 'epub' | 'player';
     readerProgress?: number;
     epub?: EpubBookData;
@@ -284,7 +289,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     topbarShowImport: true,
     topbarShowExport: true,
     updateAutoCheck: true,
+    updateChannel: 'stable',
     appLanguage: 'ru',
+    touchMode: 'auto',
     autoScrollOffset: 80,
     theme: 'dark',
     replacements: [], removeWhitespace: false, requireJapanese: false, ignoreDuplicates: true,

@@ -54,3 +54,18 @@ pub fn install(window: &tauri::WebviewWindow) {
     });
     if let Err(error) = result { eprintln!("Unable to monitor WebView renderer: {error}"); }
 }
+
+/// Tells WebView2 whether its window is on screen. A hidden or minimized
+/// window keeps rendering and running timers at full rate unless the controller
+/// is told it is invisible; with `IsVisible = false` Chromium throttles the page
+/// (fewer wakeups on a laptop running Setsuna in the tray).
+pub fn set_visible(window: &tauri::WebviewWindow, visible: bool) {
+    let _ = window.with_webview(move |platform| unsafe {
+        let controller = platform.controller();
+        let mut current = Default::default();
+        if controller.IsVisible(&mut current).is_ok() && current.as_bool() == visible {
+            return;
+        }
+        let _ = controller.SetIsVisible(visible);
+    });
+}

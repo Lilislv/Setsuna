@@ -14,6 +14,7 @@ installAutoHideScrollbars();
 import "./styles/motion.css";
 import "./jl-window.css";
 import { disableNativeContextMenu } from "./utils/nativeContextMenu";
+import { isTapGesture, setTouchModeSetting, useTouchMode } from "./utils/touchMode";
 
 disableNativeContextMenu();
 
@@ -48,6 +49,21 @@ const BACKLOG_KEY = "setsuna-jl-mode-backlog-v2";
 const windowApi = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+// Collapsed Flow is this small round window (logical px, as in main.rs).
+const BUBBLE_SIZE = 56;
+// Where the bubble was last time when it lives apart from the window ({x, y}, screen logical px).
+const BUBBLE_HOME_KEY = "setsuna-flow-bubble-home";
+// The one-time explanation of folding into the bubble was dismissed.
+const BUBBLE_HINT_KEY = "setsuna-flow-bubble-hint-seen";
+
+const readBubbleHome = (): { x: number; y: number } | null => {
+    try {
+        const home = JSON.parse(localStorage.getItem(BUBBLE_HOME_KEY) || "null");
+        return home && Number.isFinite(home.x) && Number.isFinite(home.y) ? home : null;
+    } catch {
+        return null;
+    }
+};
 
 const readSettings = (): AppSettings => {
     try {
@@ -110,6 +126,18 @@ function JlWindow() {
     const lookupSerialRef = useRef(0);
     const lastLookupRef = useRef("");
     const settingsRawRef = useRef(localStorage.getItem(SETTINGS_KEY) || "{}");
+    // Collapsed into the bubble: the window shrinks so the game gets its
+    // clicks and taps back. Lines keep arriving; the bubble blinks.
+    const [collapsed, setCollapsed] = useState(false);
+    const collapsedRef = useRef(false);
+    const [bubblePing, setBubblePing] = useState(0);
+    const [unseen, setUnseen] = useState(0);
+    const activityRef = useRef(performance.now());
+    const lookupShownRef = useRef(false);
+    const mouseInsideRef = useRef(false);
+    const swipeRef = useRef<{ id: number; x: number; y: number; at: number } | null>(null);
+    const dragRef = useRef<Drag | null>(null);
+    const nudgeRef = useRef({ dw: 0, dh: 0, busy: false });
 
     const currentLine = backlog[historyIndex] || "";
     const language = settings.appLanguage === "en" ? "en" : "ru";
@@ -117,7 +145,22 @@ function JlWindow() {
     // the game, which keeps focus); moving to the next word follows it, like
     // Shift-scanning. "click": a click on the word.
     const lookupMode = settings.jlModeLookupMode === "click" ? "click" : "scan";
-    const canHover = lookupMode === "scan";
+    // Touch mode (convertibles): no hover, so a tap looks up, the bar stays
+    // on screen, swipes walk the lines and the window moves with a finger.
+    useEffect(() => { setTouchModeSetting(settings.touchMode); }, [settings.touchMode]);
+    const touch = useTouchMode();
+    const canHover = lookupMode === "scan" && !touch;
+    // Unset: on in touch mode (where Flow covers the game you tap), off with a mouse.
+    const autoCollapse = settings.jlModeAutoCollapse ?? touch;
+    const bubbleDetached = settings.jlModeBubbleDetached === true;
+    const [bubbleHint, setBubbleHint] = useState(() => localStorage.getItem(BUBBLE_HINT_KEY) !== "1");
+    const showBubbleHint = bubbleHint && autoCollapse;
+    const dismissBubbleHint = useCallback(() => {
+        localStorage.setItem(BUBBLE_HINT_KEY, "1");
+        setBubbleHint(false);
+    }, []);
+    const collapseDelayMs = clamp(Number(settings.jlModeAutoCollapseDelay) || 6, 2, 60) * 1000;
+    const markActivity = useCallback(() => { activityRef.current = performance.now(); }, []);
     const canClick = true;
     const scanDelay = clamp(Number(settings.jlModeScanDelay ?? 200), 0, 1000);
 
@@ -150,6 +193,7 @@ function JlWindow() {
 
     const hideLookup = useCallback(() => {
         lastLookupRef.current = "";
+        lookupShownRef.current = false;
         window.getSelection()?.removeAllRanges();
         void invoke("hide_jl_lookup_window").catch(() => {});
     }, []);
@@ -185,13 +229,37 @@ function JlWindow() {
         } else {
             setNewCount((count) => count + 1);
         }
+        if (collapsedRef.current) {
+            setBubblePing((value) => value + 1);
+            setUnseen((count) => count + 1);
+        }
         if (readSettings().jlModeHideLookupOnNewText !== false) hideLookup();
     }, [hideLookup]);
+
+    // Flow's windows exist (hidden) from startup. While hidden it polls nothing:
+    // every timer tick and IPC call wakes the CPU of a laptop on battery.
+    const [flowVisible, setFlowVisible] = useState(false);
+    useEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        invoke<boolean>("is_jl_mode_window_open").then((open) => { if (!disposed) setFlowVisible(Boolean(open)); }).catch(() => {});
+        listen<boolean>("setsuna://flow-visibility", (event) => setFlowVisible(Boolean(event.payload)))
+            .then((fn) => { if (disposed) fn(); else unlisten = fn; });
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
+    }, []);
 
     useEffect(() => {
         let unlisten: (() => void) | undefined;
         listen<string>("jl_mode_line", (event) => appendLine(event.payload)).then((fn) => { unlisten = fn; });
         invoke<string>("get_jl_mode_line").then(appendLine).catch(() => {});
+        if (!flowVisible) return () => unlisten?.();
+        if (localStorage.getItem(SETTINGS_KEY) !== settingsRawRef.current) {
+            settingsRawRef.current = localStorage.getItem(SETTINGS_KEY) || "{}";
+            setSettings(readSettings());
+        }
         const settingsTimer = window.setInterval(() => {
             const raw = localStorage.getItem(SETTINGS_KEY) || "{}";
             if (raw === settingsRawRef.current) return;
@@ -204,7 +272,7 @@ function JlWindow() {
             window.clearInterval(settingsTimer);
             window.clearInterval(lineTimer);
         };
-    }, [appendLine]);
+    }, [appendLine, flowVisible]);
 
     useEffect(() => {
         let unlisten: (() => void) | undefined;
@@ -222,10 +290,13 @@ function JlWindow() {
                 .catch(() => {});
         };
         syncTimer();
-        const timer = window.setInterval(syncTimer, 250);
+        let unlisten: (() => void) | undefined;
+        listen<boolean>("flow_timer_state", (event) => {
+            if (!disposed) setTimerPaused(event.payload);
+        }).then((fn) => { if (disposed) fn(); else unlisten = fn; });
         return () => {
             disposed = true;
-            window.clearInterval(timer);
+            unlisten?.();
         };
     }, []);
 
@@ -334,6 +405,8 @@ function JlWindow() {
             bottom: window.screenY + (card?.bottom ?? rect.bottom),
         };
         await invoke("show_jl_lookup_window", { payload, anchor });
+        lookupShownRef.current = true;
+        activityRef.current = performance.now();
     }, [currentLine, selectMatch]);
 
     const runLookupAt = useCallback(async (x: number, y: number, explicitCursor?: number) => {
@@ -356,6 +429,154 @@ function JlWindow() {
         const first = currentLine.search(/[A-Za-z\u3040-\u30ff\u3400-\u9fff]/);
         if (first >= 0) window.setTimeout(() => void runLookupAt(30, 44, first), 80);
     }, [currentLine, historyIndex, backlog.length, settings.jlModeAutoLookupFirstWord, runLookupAt]);
+
+    const collapse = useCallback(() => {
+        if (collapsedRef.current) return;
+        hideLookup();
+        const card = document.querySelector(".flow-card")?.getBoundingClientRect();
+        const bubbleX = card ? card.right - BUBBLE_SIZE - 10 : window.innerWidth - BUBBLE_SIZE;
+        const bubbleY = card ? card.top + 10 : 0;
+        collapsedRef.current = true;
+        setUnseen(0);
+        setAppearanceOpen(false);
+        setCollapsed(true);
+        const detached = readSettings().jlModeBubbleDetached === true;
+        const home = detached ? readBubbleHome() : null;
+        void invoke("set_flow_collapsed", { collapsed: true, bubbleX, bubbleY, detached, homeX: home?.x, homeY: home?.y }).catch(() => {
+            collapsedRef.current = false;
+            setCollapsed(false);
+        });
+    }, [hideLookup]);
+
+    const expand = useCallback(() => {
+        if (!collapsedRef.current) return;
+        collapsedRef.current = false;
+        activityRef.current = performance.now();
+        const rememberHome = async () => {
+            // A bubble with its own place comes back there next time.
+            if (!windowApi || readSettings().jlModeBubbleDetached !== true) return;
+            const [position, scale] = await Promise.all([windowApi.outerPosition(), windowApi.scaleFactor()]);
+            localStorage.setItem(BUBBLE_HOME_KEY, JSON.stringify({ x: position.x / scale, y: position.y / scale }));
+        };
+        void rememberHome()
+            .catch(() => {})
+            .then(() => invoke("set_flow_collapsed", { collapsed: false }))
+            .catch(() => {})
+            .finally(() => setCollapsed(false));
+    }, []);
+
+    // A reloaded page must not stay tiny; opening Flow again shows it whole.
+    useEffect(() => {
+        void invoke("set_flow_collapsed", { collapsed: false }).catch(() => {});
+        let unlistenVisible: (() => void) | undefined;
+        let unlistenHidden: (() => void) | undefined;
+        listen<boolean>("setsuna://flow-visibility", (event) => { if (event.payload) expand(); }).then((fn) => { unlistenVisible = fn; });
+        listen("jl_lookup_hidden", () => {
+            // Closed from outside too (a tap on the game): drop the word highlight.
+            lookupShownRef.current = false;
+            lastLookupRef.current = "";
+            window.getSelection()?.removeAllRanges();
+            activityRef.current = performance.now();
+        }).then((fn) => { unlistenHidden = fn; });
+        return () => {
+            unlistenVisible?.();
+            unlistenHidden?.();
+        };
+    }, [expand]);
+
+    // Auto-collapse after a while without lookups. It waits while a lookup is
+    // open, the opacity popover is open or a mouse rests over the window.
+    useEffect(() => {
+        if (!flowVisible || !autoCollapse || collapsed || appearanceOpen || showBubbleHint) return;
+        activityRef.current = performance.now();
+        const timer = window.setInterval(() => {
+            if (collapsedRef.current || lookupShownRef.current || mouseInsideRef.current) return;
+            if (performance.now() - activityRef.current >= collapseDelayMs) collapse();
+        }, 400);
+        return () => window.clearInterval(timer);
+    }, [flowVisible, autoCollapse, collapsed, appearanceOpen, showBubbleHint, collapseDelayMs, collapse]);
+
+    // Finger drag (and the bubble, also with a mouse). Moving: the grabbed
+    // point must stay under the finger, so each step moves the window by the
+    // finger's offset from that point in window (client) coordinates. screenX
+    // is not used: while the window moves, Chromium reports it against the old
+    // window position for a moment and the window jumped back and forth.
+    // Events hit-tested before the last move landed are dropped for the same
+    // reason. Resizing keeps the window origin, so client deltas are exact.
+    type Drag = {
+        id: number; mode: "move" | "resize"; onTap?: () => void; moved: boolean;
+        grabX: number; grabY: number; lastX: number; lastY: number;
+        busy: boolean; settledAt: number; pending: { x: number; y: number; t: number } | null;
+    };
+    const flushNudge = useCallback(() => {
+        const nudge = nudgeRef.current;
+        if (nudge.busy || (!nudge.dw && !nudge.dh)) return;
+        const { dw, dh } = nudge;
+        nudge.dw = 0; nudge.dh = 0;
+        nudge.busy = true;
+        void invoke("nudge_flow_window", { dx: 0, dy: 0, dw, dh })
+            .catch(() => {})
+            .finally(() => {
+                nudge.busy = false;
+                flushNudge();
+            });
+    }, []);
+    const pumpMove = (drag: Drag) => {
+        if (drag.busy || !drag.pending) return;
+        const next = drag.pending;
+        drag.pending = null;
+        if (next.t < drag.settledAt) return;
+        const dx = next.x - drag.grabX;
+        const dy = next.y - drag.grabY;
+        if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+        drag.busy = true;
+        void invoke("nudge_flow_window", { dx, dy, dw: 0, dh: 0 })
+            .catch(() => {})
+            .finally(() => {
+                drag.busy = false;
+                drag.settledAt = performance.now();
+                if (dragRef.current === drag) pumpMove(drag);
+            });
+    };
+    const startDrag = (event: React.PointerEvent<HTMLElement>, mode: "move" | "resize", onTap?: () => void) => {
+        if (event.button !== 0) return;
+        try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* pointer already gone */ }
+        dragRef.current = {
+            id: event.pointerId, mode, onTap, moved: false,
+            grabX: event.clientX, grabY: event.clientY, lastX: event.clientX, lastY: event.clientY,
+            busy: false, settledAt: 0, pending: null,
+        };
+    };
+    const moveDrag = (event: React.PointerEvent<HTMLElement>) => {
+        const drag = dragRef.current;
+        if (!drag || drag.id !== event.pointerId) return;
+        if (!drag.moved && Math.hypot(event.clientX - drag.grabX, event.clientY - drag.grabY) < 6) return;
+        drag.moved = true;
+        activityRef.current = performance.now();
+        if (drag.mode === "resize") {
+            const nudge = nudgeRef.current;
+            nudge.dw += event.clientX - drag.lastX;
+            nudge.dh += event.clientY - drag.lastY;
+            drag.lastX = event.clientX;
+            drag.lastY = event.clientY;
+            flushNudge();
+            return;
+        }
+        drag.pending = { x: event.clientX, y: event.clientY, t: event.timeStamp };
+        pumpMove(drag);
+    };
+    const endDrag = (event: React.PointerEvent<HTMLElement>) => {
+        const drag = dragRef.current;
+        if (!drag || drag.id !== event.pointerId) return;
+        dragRef.current = null;
+        if (!drag.moved && event.type === "pointerup") drag.onTap?.();
+    };
+    const dragHandlers = (mode: "move" | "resize", onTap?: () => void) => ({
+        onPointerDown: (event: React.PointerEvent<HTMLElement>) => startDrag(event, mode, onTap),
+        onPointerMove: moveDrag,
+        onPointerUp: endDrag,
+        onPointerCancel: endDrag,
+    });
 
     const changeFont = (delta: number) => {
         persistSettings({ jlModeFontSize: clamp((Number(settings.jlModeFontSize) || 42) + delta, 12, 160) });
@@ -452,11 +673,31 @@ function JlWindow() {
     })();
     const charsText = stats ? `${Math.round(stats.chars).toLocaleString(isEn ? "en-US" : "ru-RU")} ${L("chars", "симв.")}` : "";
 
+    if (collapsed) {
+        return (
+            <button
+                type="button"
+                key={bubblePing}
+                className={`flow-bubble${bubblePing ? " is-ping" : ""}`}
+                title={L("Show Flow", "Показать Flow")}
+                aria-label={L("Show Flow", "Показать Flow")}
+                {...dragHandlers("move", expand)}
+            >
+                <span aria-hidden="true">刹</span>
+                {unseen > 0 && <i className="flow-bubble-dot" aria-hidden="true" />}
+            </button>
+        );
+    }
+
     return (
         <main
-            className={`flow-shell${isLive ? "" : " is-history"}${frozen ? " is-pinned" : ""}${controlsVisible ? "" : " no-controls"}${barVisible || appearanceOpen ? " is-bar" : ""}`}
+            className={`flow-shell${isLive ? "" : " is-history"}${frozen ? " is-pinned" : ""}${controlsVisible ? "" : " no-controls"}${barVisible || appearanceOpen || touch ? " is-bar" : ""}${touch ? " is-touch" : ""}`}
             data-flash={flashKey}
-            onWheel={onWheel}
+            onWheel={(event) => { markActivity(); onWheel(event); }}
+            onPointerDown={markActivity}
+            onPointerMove={(event) => { if (event.pointerType === "mouse") markActivity(); }}
+            onPointerEnter={(event) => { if (event.pointerType === "mouse") mouseInsideRef.current = true; }}
+            onPointerLeave={(event) => { if (event.pointerType === "mouse") mouseInsideRef.current = false; }}
         >
             {controlsVisible && (
                 <header
@@ -464,6 +705,13 @@ function JlWindow() {
                     data-tauri-drag-region
                     onMouseEnter={() => { window.clearTimeout(barTimerRef.current); setBarVisible(true); }}
                     onMouseLeave={hideBarSoon}
+                    onPointerDown={(event) => {
+                        if (event.pointerType !== "touch" || (event.target as HTMLElement).closest("button")) return;
+                        startDrag(event, "move");
+                    }}
+                    onPointerMove={moveDrag}
+                    onPointerUp={endDrag}
+                    onPointerCancel={endDrag}
                 >
                     <div className="flow-group" >
                         <button onClick={() => navigate(-1)} disabled={historyIndex <= 0} title={L("Previous line (wheel up)", "Предыдущая строка (колесо вверх)")}>‹</button>
@@ -494,6 +742,9 @@ function JlWindow() {
                         >◐</button>
                     </div>
                     <div className="flow-group">
+                        <button className="flow-collapse-btn" onClick={collapse} title={L("Fold into a bubble (tap it to bring Flow back)", "Свернуть в пузырь (тап по нему вернёт Flow)")}>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="12" cy="12" r="5.5" /></svg>
+                        </button>
                         <button onClick={() => { if (windowApi) void windowApi.minimize(); }} title={L("Minimize", "Свернуть")}>−</button>
                         <button className="danger" onClick={() => void invoke("close_jl_mode_window")} title={L("Close Flow", "Закрыть Flow")}>×</button>
                     </div>
@@ -534,6 +785,24 @@ function JlWindow() {
                         window.clearTimeout(emptyHoverTimerRef.current);
                         emptyHoverTimerRef.current = 0;
                     }}
+                    onPointerDown={(event) => {
+                        swipeRef.current = event.pointerType === "touch" && event.isPrimary
+                            ? { id: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now() }
+                            : null;
+                    }}
+                    onPointerUp={(event) => {
+                        // A sideways swipe walks the lines: left to the newer one, right to the older.
+                        const start = swipeRef.current;
+                        swipeRef.current = null;
+                        if (!start || start.id !== event.pointerId) return;
+                        const dx = event.clientX - start.x;
+                        const dy = event.clientY - start.y;
+                        if (isTapGesture(dx, dy, performance.now() - start.at)) return;
+                        if (Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.4 && performance.now() - start.at < 700) {
+                            navigate(dx < 0 ? 1 : -1);
+                        }
+                    }}
+                    onPointerCancel={() => { swipeRef.current = null; }}
                     onClick={(event) => {
                         setAppearanceOpen(false);
                         if (!canClick || !pointTouchesText(event.clientX, event.clientY)) {
@@ -545,6 +814,18 @@ function JlWindow() {
                 >
                     {currentLine || L("Waiting for text from the game…", "Жду текст из игры…")}
                 </div>
+
+                {showBubbleHint && (
+                    <div className="flow-hint" role="note">
+                        <span>
+                            {L(
+                                `With no lookups for ${collapseDelayMs / 1000} s Flow folds into a bubble so the game gets its taps back. Tap the bubble to bring Flow back; drag it to move it. Delay, a bubble with its own place, or off: ◐ here or Settings → Flow.`,
+                                `Если ${collapseDelayMs / 1000} с ничего не лукапить, Flow свернётся в пузырь, чтобы игра снова получала касания. Тап по пузырю вернёт окно, перетаскивание двигает его. Время, отдельное место для пузыря или выключить: ◐ здесь или Настройки → Flow.`,
+                            )}
+                        </span>
+                        <button type="button" onClick={(event) => { event.stopPropagation(); dismissBubbleHint(); }}>{L("Got it", "Понятно")}</button>
+                    </div>
+                )}
 
                 {/* Always-visible corner status: reading time, and where in the history you are. */}
                 <div className="flow-status" aria-hidden="true">
@@ -578,12 +859,49 @@ function JlWindow() {
                             onChange={(event) => persistSettings({ jlModeOpacity: Number(event.target.value) })}
                             aria-label={L("Background opacity", "Прозрачность фона")}
                         />
+                        <label className="flow-appearance-check">
+                            <input
+                                type="checkbox"
+                                checked={autoCollapse}
+                                onChange={(event) => persistSettings({ jlModeAutoCollapse: event.target.checked })}
+                            />
+                            <span>{L("Fold into a bubble when idle", "Сворачивать в пузырь без лукапов")}</span>
+                        </label>
+                        {autoCollapse && (
+                            <div className="flow-appearance-delays" role="radiogroup" aria-label={L("After", "Через")}>
+                                {[3, 6, 10, 20].map((seconds) => (
+                                    <button
+                                        key={seconds}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={collapseDelayMs === seconds * 1000}
+                                        className={collapseDelayMs === seconds * 1000 ? "active" : ""}
+                                        onClick={() => persistSettings({ jlModeAutoCollapseDelay: seconds })}
+                                    >{L(`${seconds} s`, `${seconds} с`)}</button>
+                                ))}
+                            </div>
+                        )}
+                        {autoCollapse && (
+                            <label className="flow-appearance-check" title={L("Off: the bubble appears where Flow was and Flow opens around it. On: the bubble remembers its own place and Flow opens where it was.", "Выкл.: пузырь появляется на месте окна, и окно открывается вокруг него. Вкл.: у пузыря своё место, а окно открывается там, где было.")}>
+                                <input
+                                    type="checkbox"
+                                    checked={bubbleDetached}
+                                    onChange={(event) => persistSettings({ jlModeBubbleDetached: event.target.checked })}
+                                />
+                                <span>{L("The bubble has its own place", "У пузыря своё место")}</span>
+                            </label>
+                        )}
                     </section>
                 )}
 
                 {(["North", "East", "South", "West", "NorthWest", "NorthEast", "SouthWest", "SouthEast"] as ResizeEdge[]).map((edge) => (
                     <div key={edge} className={`jl-resize ${edge.toLowerCase()}`} onMouseDown={() => { if (windowApi) void windowApi.startResizeDragging(edge); }} />
                 ))}
+                {touch && (
+                    <div className="flow-resize-grip" aria-label={L("Resize", "Размер")} {...dragHandlers("resize")}>
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M14 6 6 14M14 11l-3 3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+                    </div>
+                )}
             </section>
         </main>
     );

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { useTouchMode } from '../utils/touchMode';
 import { DndContext, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent, type Modifier } from '@dnd-kit/core';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Tab } from '../utils/constants';
 import { getTranslator } from '../utils/i18n';
 import { getDecks } from '../utils/anki';
-import { YATSU_READER_AVAILABLE } from '../utils/featureFlags';
 import AppMenu, { MenuIcons, type AppMenuSource } from './AppMenu';
 import DeckPicker from './DeckPicker';
 import { COACH_ACTIVE_EVENT } from '../features/onboarding/Coachmarks';
@@ -15,6 +15,14 @@ import { useJelly } from '../utils/jelly';
 import { IconSparkle } from './Icons';
 import { sharedBadge, sharedBadgeClass } from './sharedLiveBadge';
 import type { ShareStatus } from '../utils/useSharedReading';
+import { HariIcon } from '../features/hari/HariIcon';
+import {
+    formatHariStatusText,
+    formatHariTileHint,
+    formatHariTopBarLabel,
+    resolveTabHariState,
+    resolveTopBarSource,
+} from '../features/hari/hariTypes';
 
 type TabStatus = NonNullable<Tab['status']>;
 
@@ -76,7 +84,6 @@ function SortableTabRow({ id, index, className, rowProps, children }: {
  * toolbar action. Nothing is drawn over the text until Esc is pressed.
  */
 export const TopBar = ({
-    openEpubWorkspace,
     tabs,
     activeTabId,
     switchTab,
@@ -92,6 +99,9 @@ export const TopBar = ({
     toggleWs,
     useClipboard,
     toggleClipboard,
+    hariStatus,
+    openHariModal,
+    toggleHari,
     openSearch,
     openImport,
     openExport,
@@ -127,7 +137,6 @@ export const TopBar = ({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [isMenuOpen]);
     const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
-    const primaryWebSocketId = settings?.primaryWebSocketId || settings?.websockets?.[0]?.id;
 
     const statusMeta = (status?: Tab['status']) => {
         if (status === 'reading') return { label: isEn ? 'Reading' : 'Читаю', color: '#4CAF50' };
@@ -257,26 +266,42 @@ export const TopBar = ({
     }, [isMenuOpen, tabMenu, lookupOpen, closeLookup, escMenuBlocked]);
 
     const activeWebSockets: any[] = settings?.websockets || [];
+    const activeHariState = resolveTabHariState(activeTab?.id, activeTab?.hari, hariStatus);
+    const hariTileTone: 'connected' | 'connecting' | 'warning' | 'error' | 'off' =
+        activeHariState === 'connected'
+            ? 'connected'
+            : activeHariState === 'connecting'
+                ? 'connecting'
+                : activeHariState === 'exe_not_open'
+                    ? 'warning'
+                    : activeHariState === 'script_not_found' || activeHariState === 'runtime_missing' || activeHariState === 'error'
+                        ? 'error'
+                        : 'off';
+
     const menuSources: AppMenuSource[] = [
-        ...[...activeWebSockets]
-            .sort((a: any, b: any) => (a.id === primaryWebSocketId ? -1 : b.id === primaryWebSocketId ? 1 : 0))
-            .map((ws: any) => ({
-                id: `ws:${ws.id}`,
-                label: ws.name,
-                active: Boolean(wsStatuses?.[ws.id]),
-                pending: Boolean(wsIntents?.[ws.id] && !wsStatuses?.[ws.id]),
-                primary: ws.id === primaryWebSocketId,
-                onToggle: () => toggleWs(ws.id),
-            })),
+        ...activeWebSockets.map((ws: any) => ({
+            id: `ws:${ws.id}`,
+            label: ws.name,
+            active: Boolean(wsStatuses?.[ws.id]),
+            pending: Boolean(wsIntents?.[ws.id] && !wsStatuses?.[ws.id]),
+            onToggle: () => toggleWs(ws.id),
+        })),
         { id: 'clipboard', label: t('topbar.clipboard'), active: Boolean(useClipboard), onToggle: toggleClipboard },
     ];
     const menuTiles = [
+        {
+            id: 'hari',
+            label: 'Hari',
+            hint: formatHariTileHint(activeTab?.hari, hariStatus, activeTab?.id, isEn),
+            icon: <HariIcon size={19} />,
+            iconTone: hariTileTone,
+            onSelect: () => openHariModal?.(activeTab?.id),
+        },
         { id: 'capture', label: isEn ? 'Capture' : 'Захват', hint: activeTab?.captureSource?.name || t('topbar.captureSource'), icon: <MenuIcons.IconPin />, onSelect: openCaptureSourcePicker },
         { id: 'deck', label: isEn ? 'Anki deck' : 'Колода', hint: activeTab?.ankiDeck || (isEn ? `As in settings: ${settings?.ankiDeck || '-'}` : `Как в настройках: ${settings?.ankiDeck || '-'}`), icon: <MenuIcons.IconDeck />, onSelect: () => setDeckPickerOpen(true) },
         { id: 'shared', label: isEn ? 'Read together' : 'Читать вместе', hint: activeTab?.shared ? (activeTab.shared.role === 'host' ? (isEn ? `On air · ${activeTab.shared.code}` : `В эфире · ${activeTab.shared.code}`) : (isEn ? `Following · ${activeTab.shared.code}` : `Смотрю эфир · ${activeTab.shared.code}`)) : (isEn ? 'Broadcast or join by code' : 'Эфир вкладки или вход по коду'), icon: <MenuIcons.IconShare />, onSelect: () => openSharedReading?.(activeTab?.id) },
         { id: 'flow', label: 'Flow', hint: isEn ? 'Floating reader' : 'Окно поверх игры', icon: <MenuIcons.IconLayers />, onSelect: openJlModeWindow },
         { id: 'search', label: t('common.search'), hint: 'Ctrl + F', icon: <MenuIcons.IconSearch />, onSelect: openSearch },
-        ...(YATSU_READER_AVAILABLE ? [{ id: 'yatsu', label: 'Yatsu', hint: 'EPUB', icon: <MenuIcons.IconBookTab />, onSelect: openEpubWorkspace }] : []),
         { id: 'settings', label: t('topbar.settings'), hint: isEn ? 'Sources, lookup, Anki' : 'Источники, лукап, Anki', icon: <MenuIcons.IconSettings />, onSelect: openSettings },
     ];
     const activeStatus = statusMeta(activeTab?.status);
@@ -360,12 +385,21 @@ export const TopBar = ({
         });
         return () => cancelAnimationFrame(frame);
     }, [activeTabId, tabs.length, isMenuOpen]);
-    const primaryWs = activeWebSockets.find((ws: any) => ws.id === primaryWebSocketId) || activeWebSockets[0];
-    const sourceConnected = primaryWs ? Boolean(wsStatuses?.[primaryWs.id]) : Boolean(useClipboard);
-    const sourcePending = primaryWs ? Boolean(wsIntents?.[primaryWs.id] && !wsStatuses?.[primaryWs.id]) : false;
+    const topSource = resolveTopBarSource({
+        tabId: activeTab?.id,
+        hari: activeTab?.hari,
+        lastHookSource: activeTab?.lastHookSource,
+        hariStatus,
+        activeWebSockets,
+        wsStatuses,
+        wsIntents,
+        useClipboard,
+    });
     // The lookup popup often opens at the top of the window (first lines), right
     // where the island appears; keep the island out of its way while it is open.
-    const islandHidden = !islandVisible || isMenuOpen || Boolean(lookupOpen);
+    // Touch mode has no hover to reveal the island, so it stays on screen.
+    const touchInput = useTouchMode();
+    const islandHidden = (!islandVisible && !touchInput) || isMenuOpen || Boolean(lookupOpen);
 
     // Archived tabs: opening one shows it read-only, nothing moves it out of the archive.
     const archiveList = (
@@ -526,19 +560,60 @@ export const TopBar = ({
                     <span className="reader-island-meta">{formatChars(activeChars)} {charsLabel}</span>
                 </button>
                 <span className="reader-island-divider" aria-hidden="true" />
-                <button
-                    type="button"
-                    className={`reader-island-source${sourceConnected ? ' is-active' : ''}${sourcePending ? ' is-pending' : ''}`}
-                    data-coach="source"
-                    tabIndex={islandHidden ? -1 : 0}
-                    onClick={() => (primaryWs ? toggleWs(primaryWs.id) : toggleClipboard())}
-                    title={primaryWs
-                        ? `${primaryWs.name}: ${sourceConnected ? (isEn ? 'connected' : 'подключён') : (isEn ? 'disconnected' : 'отключён')}`
-                        : t('topbar.clipboard')}
-                >
-                    <span className="reader-island-dot" aria-hidden="true" />
-                    {primaryWs ? primaryWs.name : t('topbar.clipboard')}
-                </button>
+                {topSource.kind === 'hari' ? (() => {
+                    const st = topSource.state;
+                    const needsConfig = !topSource.configured || st === 'script_not_found' || st === 'runtime_missing';
+                    const badgeChar =
+                        st === 'script_not_found' || st === 'runtime_missing' || st === 'error'
+                            ? '!'
+                            : st === 'exe_not_open'
+                                ? '…'
+                                : st === 'connected'
+                                    ? '✓'
+                                    : null;
+                    const tooltipParts = [
+                        `Hari (針): ${formatHariStatusText(st, isEn)}`,
+                        topSource.exeName ? `exe: ${topSource.exeName}` : '',
+                        topSource.scriptName ? `${isEn ? 'script' : 'скрипт'}: ${topSource.scriptName}` : '',
+                        needsConfig
+                            ? (isEn ? 'Click to configure' : 'Клик — настроить')
+                            : (isEn ? 'Click to toggle · Right-click to configure' : 'Клик — вкл/выкл · ПКМ — настройки'),
+                    ].filter(Boolean);
+                    return (
+                        <button
+                            type="button"
+                            className={`reader-island-source is-hari is-hari-${st}`}
+                            data-coach="source"
+                            tabIndex={islandHidden ? -1 : 0}
+                            onClick={() => (needsConfig ? openHariModal?.(activeTab?.id) : toggleHari?.())}
+                            onContextMenu={(e) => {
+                                e.preventDefault();
+                                openHariModal?.(activeTab?.id);
+                            }}
+                            title={tooltipParts.join(' · ')}
+                        >
+                            <span className="reader-island-hari-icon" aria-hidden="true">
+                                <HariIcon size={14} />
+                                {badgeChar && <span className="reader-island-hari-badge">{badgeChar}</span>}
+                            </span>
+                            <span>{formatHariTopBarLabel(st, isEn, topSource.exeName)}</span>
+                        </button>
+                    );
+                })() : (
+                    <button
+                        type="button"
+                        className={`reader-island-source${topSource.kind === 'ws' ? (topSource.connected ? ' is-active' : '') + (topSource.pending ? ' is-pending' : '') : (topSource.active ? ' is-active' : '')}`}
+                        data-coach="source"
+                        tabIndex={islandHidden ? -1 : 0}
+                        onClick={() => (topSource.kind === 'ws' ? toggleWs(topSource.ws.id) : toggleClipboard())}
+                        title={topSource.kind === 'ws'
+                            ? `${topSource.ws.name}: ${topSource.connected ? (isEn ? 'connected' : 'подключён') : (isEn ? 'disconnected' : 'отключён')}`
+                            : `${t('topbar.clipboard')}: ${topSource.active ? (isEn ? 'enabled' : 'включён') : (isEn ? 'disabled' : 'выключен')}`}
+                    >
+                        <span className="reader-island-dot" aria-hidden="true" />
+                        {topSource.kind === 'ws' ? topSource.ws.name : t('topbar.clipboard')}
+                    </button>
+                )}
                 <button
                     type="button"
                     className={`reader-island-flow${flowOpen ? ' is-active' : ''}`}
@@ -619,6 +694,11 @@ export const TopBar = ({
                         ) : (<>
                         <button className="tab-context-item" onClick={() => renameTab(contextTab.id)}>{isEn ? 'Rename' : 'Переименовать'}</button>
                         <button className="tab-context-item" onClick={() => duplicateTab(contextTab.id)}>{isEn ? 'Duplicate' : 'Дублировать'}</button>
+                        <button className="tab-context-item" onClick={() => { openHariModal?.(contextTab.id); setTabMenu(null); setIsMenuOpen(false); }}>
+                            {contextTab.hari?.enabled
+                                ? `針 Hari · ${contextTab.hari.exeName || (isEn ? 'active' : 'активна')}`
+                                : (isEn ? '針 Configure Hari…' : '針 Настроить Hari…')}
+                        </button>
                         <button className="tab-context-item" onClick={() => { openSharedReading?.(contextTab.id); setTabMenu(null); }}>
                             {contextTab.shared?.role === 'host' ? (isEn ? `On air · ${contextTab.shared.code}` : `В эфире · ${contextTab.shared.code}`)
                                 : contextTab.shared?.role === 'viewer' ? (isEn ? 'Broadcast you follow…' : 'Эфир, который смотришь…')

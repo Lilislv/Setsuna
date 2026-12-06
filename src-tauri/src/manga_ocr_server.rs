@@ -777,9 +777,12 @@ for line in sys.stdin:
         let token_clone = clean_token.clone();
 
         let join = std::thread::spawn(move || {
+            // Idle backoff (see lan_accept_backoff in main.rs).
+            let mut last_request = std::time::Instant::now();
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        last_request = std::time::Instant::now();
                         let tok = token_clone.clone();
                         let app = app.clone();
                         std::thread::spawn(move || {
@@ -787,7 +790,7 @@ for line in sys.stdin:
                         });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(45));
+                        std::thread::sleep(Duration::from_millis(if last_request.elapsed() > Duration::from_secs(3) { 250 } else { 45 }));
                     }
                     Err(_) => break,
                 }

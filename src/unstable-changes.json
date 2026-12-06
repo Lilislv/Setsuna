@@ -1,0 +1,48 @@
+{
+  "baseVersion": "0.6.0",
+  "build": 1,
+  "entries": [
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Канал нестабильных обновлений: Настройки → Обновления → Нестабильный / Unstable update channel"
+    },
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Flow запоминает позицию и размер окна; у пузыря своё место, настраиваемая задержка, можно выключить; лукап закрывается тапом мимо окна / Flow remembers its rect; bubble placement, delay and off switch; tap outside closes lookup"
+    },
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Сенсорный режим: видны кнопки строк в хукере / Touch mode: line buttons are visible"
+    },
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Таймер на паузу, когда Hari теряет игру / Timer pauses when Hari loses the game"
+    },
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Меньше нагрузки на CPU в простое (ноутбуки) / Lower idle CPU use"
+    },
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Anki: исправлены пустые карточки с телефона и текст ошибки озвучки в поле / Anki: fixed empty mobile cards and audio error text in fields"
+    },
+    {
+      "build": 1,
+      "date": "2026-12-06",
+      "commit": "c615035-dirty",
+      "text": "Всё из dev после 0.6.0: каталог бесплатных книг, PDF-ридер, переходы глав, туры-подсказки, shared reading v2, мобильные улучшения / Everything on dev since 0.6.0"
+    }
+  ]
+}

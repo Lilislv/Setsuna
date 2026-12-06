@@ -6,6 +6,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { getTranslator } from '../utils/i18n';
 import { tokenizeLookupText } from '../utils/appRuntime';
 import { IconSparkle } from './Icons';
+import { useTouchMode } from '../utils/touchMode';
 
 const IconCopy = () => <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>;
 const IconCheck = () => <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4CAF50" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>;
@@ -453,7 +454,7 @@ export const TokenizedLine = ({ text, searchQuery, onLookupToken, furiganaMode =
     })}</>;
 };
 
-const TextLineItem = memo(function TextLineItem({ line, index, suppliedFurigana, onDelete, onEdit, furiganaMode, searchQuery, isActiveSearchMatch, contextBefore = "", contextAfter = "", language = 'ru', onLookupToken, onTokenTap, activeToken, onExplain, onStartSelect, selectMode = false, selected = false, onToggleSelect, readOnly = false, onSpotlight, isSpotlight = false, spotlightAuthor = null }: any) {
+const TextLineItem = memo(function TextLineItem({ line, index, suppliedFurigana, onDelete, onEdit, furiganaMode, searchQuery, isActiveSearchMatch, contextBefore = "", contextAfter = "", language = 'ru', onLookupToken, onTokenTap, activeToken, onExplain, onStartSelect, selectMode = false, selected = false, onToggleSelect, readOnly = false, onSpotlight, isSpotlight = false, spotlightAuthor = null, touchActive = false, onTouchFocus }: any) {
     const [isHovered, setIsHovered] = useState(false);
     const [isCopied, setIsCopied] = useState(false);
     const [isEditing, setIsEditing] = useState(false);
@@ -484,10 +485,11 @@ const TextLineItem = memo(function TextLineItem({ line, index, suppliedFurigana,
         : selectMode && isHovered
         ? 'inset 0 0 0 1px var(--border-main)'
         : 'none';
-    const showActions = !selectMode && (isHovered || isEditing || isActiveSearchMatch);
+    // Touch mode has no hover: the last tapped line shows its buttons.
+    const showActions = !selectMode && (isHovered || isEditing || isActiveSearchMatch || touchActive);
 
     return (
-        <div className={`text-line-wrapper${selectMode ? ' is-selectable' : ''}${selected ? ' is-selected' : ''}`} data-line-index={index} data-raw-text={line} onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)} onClickCapture={selectMode ? (e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect?.(index); } : undefined} style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', width: 'fit-content', maxWidth: '100%', boxSizing: 'border-box', margin: 0, padding: '6px 10px', borderRadius: '8px', backgroundColor: bgColor, boxShadow: lineBoxShadow, cursor: selectMode ? 'pointer' : undefined, userSelect: selectMode ? 'none' : undefined, transition: 'background-color 0.2s, box-shadow 0.2s', position: 'relative' }}>
+        <div className={`text-line-wrapper${selectMode ? ' is-selectable' : ''}${selected ? ' is-selected' : ''}`} data-line-index={index} data-raw-text={line} onPointerDown={(e) => { if (e.pointerType === 'touch') onTouchFocus?.(index); }} onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)} onClickCapture={selectMode ? (e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect?.(index); } : undefined} style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', width: 'fit-content', maxWidth: '100%', boxSizing: 'border-box', margin: 0, padding: '6px 10px', borderRadius: '8px', backgroundColor: bgColor, boxShadow: lineBoxShadow, cursor: selectMode ? 'pointer' : undefined, userSelect: selectMode ? 'none' : undefined, transition: 'background-color 0.2s, box-shadow 0.2s', position: 'relative' }}>
             {isSpotlight && spotlightAuthor && (
                 <span style={{ fontSize: '11px', fontWeight: 600, color: spotColor, marginBottom: '2px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                     👆 {spotlightAuthor.name}
@@ -575,6 +577,9 @@ const TextLineItem = memo(function TextLineItem({ line, index, suppliedFurigana,
 
 const TextContainer = memo(function TextContainer({ contentKey, lines = [], lineFurigana = [], isFlashing = false, onDelete, onEdit, furiganaMode, autoScrollOffset = 80, searchQuery = "", activeSearchLineIdx = -1, searchTrigger = 0, panelPosition = 'bottom', language = 'ru', textOrientation = 'horizontal', readerProgress = 0, onReaderProgress, onLookupToken, lookupActive = false, onExplainLines, readOnly = false, onSpotlightLine, spotlightLineIndex = null, spotlightAuthor = null, scrollToLineRequest = null }: any) {
   const parentRef = useRef<HTMLDivElement>(null);
+  // Desktop touch mode: the line tapped last shows its copy/edit/delete buttons.
+  const touchInput = useTouchMode();
+  const [touchLine, setTouchLine] = useState(-1);
   // AI explanations: one line from its button, or several picked in selection mode.
   const [selectMode, setSelectMode] = useState(false);
   const [selectedLines, setSelectedLines] = useState<number[]>([]);
@@ -1091,6 +1096,8 @@ const TextContainer = memo(function TextContainer({ contentKey, lines = [], line
                             onSpotlight={onSpotlightLine}
                             isSpotlight={spotlightLineIndex === index}
                             spotlightAuthor={spotlightAuthor}
+                            touchActive={touchInput && touchLine === index}
+                            onTouchFocus={setTouchLine}
                         />
                     )}
                 </div>

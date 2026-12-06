@@ -11,7 +11,7 @@ When this file and the code disagree, trust the code.
 
 ## Stack
 
-- Frontend: React 19, Vite 7, TypeScript. Entry points: `index.html` (main app), plus separate windows `lookup-window.html`, `jl-window.html` / `jl-popup.html` (Setsuna Flow), `capture-region.html`, `yatsu-lookup.html`.
+- Frontend: React 19, Vite 7, TypeScript. Entry points: `index.html` (main app), plus separate windows `lookup-window.html`, `jl-window.html` / `jl-popup.html` (Setsuna Flow), `capture-region.html`.
 - Desktop shell: Tauri 2 (Windows primary, Linux + Arch package in `packaging/arch/`).
 - Android: Tauri mobile + native Kotlin in `src-tauri/gen/android/app/src/main/java/com/serichka/setsuna/`.
 - Backend: Rust in `src-tauri/src/`. Most Tauri commands are registered in `main.rs` (desktop) and `lib.rs` (mobile entry).
@@ -23,7 +23,7 @@ When this file and the code disagree, trust the code.
 | Mode | Status | Notes |
 | --- | --- | --- |
 | TextHooker | Released | Main reader: tabs, history, archive, stats, lookup, Anki. |
-| EPUB reader (Yatsu) | Private / dev only | `epub_import.rs`, `yatsu.rs`, `yatsu-reader.js`. Enabled with `VITE_PRIVATE_READER=1` or dev build (`src/utils/featureFlags.ts`). |
+| Reader (EPUB / TXT / HTMLZ / Manga) | Released (Beta) | Native built-in reader (`src/features/epub/*`, `src/features/manga/*`, `epub_import.rs`, `manga_import.rs`). |
 | Anime player | Dev only | `PlayerSkeleton.tsx`, `player_media.rs` (ffmpeg clip extraction). |
 
 The old in-app browser panel has been removed; legacy browser settings are stripped on load in `App.tsx`.

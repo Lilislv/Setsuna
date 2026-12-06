@@ -1,6 +1,8 @@
 ﻿import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { readText } from '@tauri-apps/plugin-clipboard-manager';
 import { isMobilePlatform } from './utils/platform';
+import { setTouchModeSetting, useTouchMode } from './utils/touchMode';
+import { TouchMenuButton } from './components/TouchModeLayer';
 import { save, open } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { getMobileFlowTimer } from './utils/mobileOverlay';
@@ -8,12 +10,13 @@ import { cleanupMobileDictionaries, cleanupMobileEpub, openMobileEpubPicker } fr
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './utils/mobileBack';
 import { emit, emitTo, listen, UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { check, Update } from '@tauri-apps/plugin-updater';
+import { Update } from '@tauri-apps/plugin-updater';
+import { checkForChannelUpdate, normalizeUpdateChannel } from './utils/updateChannel';
+import { displayVersion } from './utils/unstableVersion';
 import { relaunch } from '@tauri-apps/plugin-process';
 import TextContainer from "./components/TextContainer";
 import { SearchBar, MobileLayout } from './components/AppLayout';
 import { TopBar } from './components/ReaderChrome';
-import YatsuWorkspace, { hideYatsuWorkspace } from "./components/YatsuWorkspace";
 import StatsPanel from "./components/StatsPanel";
 import SettingsModal, { AppSettings, WsConfig } from "./components/SettingsModal";
 import { removeGarbageTags } from "./utils/textCleaner";
@@ -63,7 +66,6 @@ import StartupSplash from "./components/StartupSplash";
 import HomeScreen from "./components/HomeScreen";
 import OnboardingLayer from "./features/onboarding/OnboardingLayer";
 import { ONBOARDING_SAMPLE_LINES } from "./features/onboarding/guides";
-import { YATSU_READER_AVAILABLE } from './utils/featureFlags';
 import PlayerWorkspace from "./features/player/PlayerWorkspace";
 import { appVersionLabel } from "./utils/appVersion";
 import { contentFingerprint, createLatestTaskQueue } from './utils/runtimeMemory';
@@ -71,6 +73,10 @@ import { selectActiveLookupResult } from './utils/lookupResults';
 import { loadCustomFont } from './utils/customFonts';
 import AiPanel, { type AiPanelRequest } from './components/AiPanel';
 import { AI_DEFAULT_MODEL, aiModelReady, fetchAiStatus } from './utils/aiAssistant';
+import { useHari } from './features/hari/useHari';
+import { useHariAutoPause } from './features/hari/useHariAutoPause';
+import HariModal from './features/hari/HariModal';
+import type { TabHookSource } from './features/hari/hariTypes';
 import {
     applyTabOrder,
     extractHookPayload,
@@ -299,6 +305,9 @@ export default function App() {
 
     const t = getTranslator(settings.appLanguage || 'ru');
     const isMobileLayout = isMobilePlatform();
+    // Desktop touch mode (convertible laptops): finger input gets tap lookup.
+    const touchActive = useTouchMode();
+    useEffect(() => { setTouchModeSetting(settings.touchMode); }, [settings.touchMode]);
 
     useEffect(() => {
         const root = document.documentElement;
@@ -412,6 +421,7 @@ export default function App() {
     const [captureSources, setCaptureSources] = useState<CaptureWindowInfo[]>([]);
     const [captureSourceSearch, setCaptureSourceSearch] = useState("");
     const [isCaptureSourceLoading, setIsCaptureSourceLoading] = useState(false);
+    const [hariModalTabId, setHariModalTabId] = useState<number | null>(null);
 
     const [confirmDialog, setConfirmDialog] = useState<{ title: string; message: string; onConfirm: () => void } | null>(null);
     const [notice, setNotice] = useState<{ title?: string; message: string } | null>(null);
@@ -693,6 +703,18 @@ export default function App() {
                 .catch(() => {});
         };
         syncFlowTimer();
+        // Desktop: Flow's timer button is announced as an event, polling it 4x/s
+        // kept a laptop awake. Android's native overlay can only be polled.
+        if (!isMobilePlatform()) {
+            let unlisten: UnlistenFn | undefined;
+            listen<boolean>('flow_timer_state', (event) => {
+                if (!disposed && event.payload !== isPausedRef.current) setIsPaused(event.payload);
+            }).then((fn) => { if (disposed) fn(); else unlisten = fn; });
+            return () => {
+                disposed = true;
+                unlisten?.();
+            };
+        }
         const interval = window.setInterval(syncFlowTimer, 250);
         return () => {
             disposed = true;
@@ -1033,7 +1055,7 @@ export default function App() {
         isCheckingUpdateRef.current = true;
         setIsCheckingUpdate(true);
         try {
-            const update = await check();
+            const update = await checkForChannelUpdate(normalizeUpdateChannel(settings.updateChannel));
             if (!update) {
                 if (manual) {
                     setUpdateDialog({
@@ -1062,7 +1084,7 @@ export default function App() {
             isCheckingUpdateRef.current = false;
             setIsCheckingUpdate(false);
         }
-    }, [settings.appLanguage]);
+    }, [settings.appLanguage, settings.updateChannel]);
 
     const installUpdate = useCallback(async () => {
         if (!updateDialog || updateDialog.kind !== 'available') return;
@@ -2552,9 +2574,16 @@ export default function App() {
         let progressDoneTimer: number | undefined;
         listen('import_progress', (e: any) => {
             window.clearTimeout(progressDoneTimer);
-            setDictImportProgress(e.payload);
-            const status = String(e.payload?.status || '');
-            if (status === 'Import complete' || status === 'Done') {
+            const payload = e.payload;
+            const status = String(payload?.status || '');
+            if (status === 'Failed') {
+                setDictImportProgress(null);
+                return;
+            }
+            setDictImportProgress(payload);
+            const dictIndex = Number(payload?.dict_index || 1);
+            const dictCount = Number(payload?.dict_count ?? payload?.total_dicts ?? 1);
+            if (dictIndex >= dictCount && (status === 'Import complete' || status === 'Done')) {
                 progressDoneTimer = window.setTimeout(() => setDictImportProgress(null), 1500);
             }
         }).then((f) => {
@@ -3495,10 +3524,6 @@ export default function App() {
         }
         setActiveWorkspace("epub");
     };
-    useEffect(() => {
-        // Also hide retained native views after a main-page recovery/reload.
-        if (YATSU_READER_AVAILABLE && resolvedWorkspace !== "epub") void hideYatsuWorkspace();
-    }, [resolvedWorkspace]);
     const epubSelectionGeneration = useRef(0);
     useEffect(() => {
         if (resolvedWorkspace !== "epub") epubSelectionGeneration.current++;
@@ -3805,6 +3830,24 @@ export default function App() {
         }
     };
 
+    const recordActiveTabHookSource = useCallback((source: TabHookSource) => {
+        const targetId = activeTabIdRef.current;
+        setTabs((prev) =>
+            prev.map((tab) => {
+                if (tab.id !== targetId || (tab.mode && tab.mode !== 'text')) return tab;
+                const cur = tab.lastHookSource;
+                if (
+                    cur
+                    && cur.kind === source.kind
+                    && (source.kind !== 'ws' || (cur.kind === 'ws' && cur.id === source.id))
+                ) {
+                    return tab;
+                }
+                return { ...tab, lastHookSource: source };
+            }),
+        );
+    }, []);
+
     const lastClipboardText = useRef("");
 
     useEffect(() => {
@@ -3818,7 +3861,7 @@ export default function App() {
 
         initClipboard();
 
-        const interval = setInterval(async () => {
+        const checkClipboard = async () => {
             try {
                 const currentText = await readText();
                 if (
@@ -3827,13 +3870,34 @@ export default function App() {
                     currentText !== lastClipboardText.current
                 ) {
                     lastClipboardText.current = currentText;
+                    recordActiveTabHookSource({ kind: 'clipboard' });
                     handleNewText(currentText, false);
                 }
             } catch {}
-        }, 500);
+        };
 
-        return () => clearInterval(interval);
-    }, [settings.useClipboard, handleNewText]);
+        // Windows tells us when the clipboard changes; elsewhere it is polled.
+        let disposed = false;
+        let interval = 0;
+        let unlisten: UnlistenFn | undefined;
+        invoke<boolean>('start_clipboard_watch')
+            .catch(() => false)
+            .then((watching) => {
+                if (disposed) return;
+                if (!watching) {
+                    interval = window.setInterval(checkClipboard, 500);
+                    return;
+                }
+                listen('setsuna://clipboard-changed', () => void checkClipboard())
+                    .then((fn) => { if (disposed) fn(); else unlisten = fn; });
+            });
+
+        return () => {
+            disposed = true;
+            window.clearInterval(interval);
+            unlisten?.();
+        };
+    }, [settings.useClipboard, handleNewText, recordActiveTabHookSource]);
 
     const [wsStatuses, setWsStatuses] = useState<Record<string, boolean>>({});
     const [wsConnecting, setWsConnecting] = useState<Record<string, boolean>>({});
@@ -3854,9 +3918,15 @@ export default function App() {
             const next = { ...prev };
             const activeSockets = (settings.websockets || []).filter((ws) => ws.active);
             const activeIds = new Set(activeSockets.map((ws) => ws.id));
-            const primaryId = settings.primaryWebSocketId && activeIds.has(settings.primaryWebSocketId)
-                ? settings.primaryWebSocketId
-                : activeSockets[0]?.id;
+            const currentTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+            const lastWsId = currentTab?.lastHookSource?.kind === 'ws' && activeIds.has(currentTab.lastHookSource.id)
+                ? currentTab.lastHookSource.id
+                : undefined;
+            const autoId = isMobileLayout
+                ? (settings.primaryWebSocketId && activeIds.has(settings.primaryWebSocketId)
+                    ? settings.primaryWebSocketId
+                    : activeSockets[0]?.id)
+                : (lastWsId || activeSockets[0]?.id);
 
             Object.keys(next).forEach((id) => {
                 if (!activeIds.has(id)) next[id] = false;
@@ -3864,12 +3934,12 @@ export default function App() {
 
             activeSockets.forEach((ws) => {
                 if (next[ws.id] === undefined) {
-                    next[ws.id] = Boolean(settings.websocketAutoConnect && ws.id === primaryId);
+                    next[ws.id] = Boolean(settings.websocketAutoConnect && ws.id === autoId);
                 }
             });
             return next;
         });
-    }, [settings.primaryWebSocketId, settings.websocketAutoConnect, settings.websockets]);
+    }, [isMobileLayout, settings.primaryWebSocketId, settings.websocketAutoConnect, settings.websockets]);
 
     const connectWs = useCallback((wsConfig: WsConfig) => {
         if (!wsConfig.url) return;
@@ -3906,7 +3976,10 @@ export default function App() {
 
             const receiveWsPayload = (raw: string) => {
                 const payload = extractHookPayload(raw);
-                if (payload.text) handleNewText(payload.text, false, true, payload.furigana);
+                if (payload.text) {
+                    recordActiveTabHookSource({ kind: 'ws', id: wsConfig.id });
+                    handleNewText(payload.text, false, true, payload.furigana);
+                }
             };
 
             ws.onmessage = (event) => {
@@ -3926,7 +3999,7 @@ export default function App() {
             wsNextRetryAtRef.current[wsConfig.id] = Date.now() + Math.min(60_000, 5_000 * Math.pow(2, failures - 1));
             setWsConnecting((prev) => ({ ...prev, [wsConfig.id]: false }));
         }
-    }, [handleNewText]);
+    }, [handleNewText, recordActiveTabHookSource]);
 
     useEffect(() => {
         const syncWebSockets = () => {
@@ -3974,6 +4047,7 @@ export default function App() {
         if (enabled) {
             wsFailureCountRef.current[id] = 0;
             wsNextRetryAtRef.current[id] = 0;
+            recordActiveTabHookSource({ kind: 'ws', id });
         } else if (wsRefs.current[id]) {
             wsRefs.current[id].close();
             delete wsRefs.current[id];
@@ -3985,6 +4059,26 @@ export default function App() {
     const toggleWs = (id: string) => {
         setWsEnabled(id, !wsIntentsRef.current[id]);
     };
+
+    const hari = useHari({
+        enabled: !isMobileLayout,
+        activeTab,
+        isTextWorkspace: resolvedWorkspace === 'texthooker',
+        onIncomingText: (text, furigana) => {
+            recordActiveTabHookSource({ kind: 'hari' });
+            handleNewText(text, false, true, furigana);
+        },
+        onUpdateTabHari: (tid, updater) => {
+            setTabs((prev) => prev.map((t) => (t.id === tid ? updater(t) : t)));
+        },
+    });
+
+    // The hooked game was closed: stop the reading timer.
+    useHariAutoPause(hari.status, settings.autoPauseOnHariExit !== false, () => setIsPaused(true));
+
+    const openHariModal = useCallback((tabId?: number) => {
+        setHariModalTabId(typeof tabId === 'number' ? tabId : activeTabIdRef.current);
+    }, []);
 
     useEffect(() => {
         return () => {
@@ -4551,10 +4645,10 @@ export default function App() {
                             <>
                                 <div style={{ color: 'var(--text-muted)', fontSize: 13, lineHeight: 1.5, marginBottom: 14 }}>
                                     {settings.appLanguage === 'en' ? 'A new Setsuna build is ready.' : 'Новая сборка Setsuna готова к установке.'}
-                                    {updateDialog.update.version ? ` ${settings.appLanguage === 'en' ? 'Version' : 'Версия'} ${updateDialog.update.version}.` : ''}
+                                    {updateDialog.update.version ? ` ${settings.appLanguage === 'en' ? 'Version' : 'Версия'} ${displayVersion(updateDialog.update.version, settings.appLanguage === 'en')}.` : ''}
                                 </div>
                                 {updateDialog.update.body && !updateDialog.busy && (
-                                    <div style={{ maxHeight: 120, overflowY: 'auto', whiteSpace: 'pre-wrap', color: 'var(--text-muted)', background: 'var(--bg-side)', border: '1px solid var(--border-main)', borderRadius: 6, padding: 10, fontSize: 12, lineHeight: 1.5, marginBottom: 14 }}>
+                                    <div style={{ maxHeight: 220, overflowY: 'auto', whiteSpace: 'pre-wrap', color: 'var(--text-muted)', background: 'var(--bg-side)', border: '1px solid var(--border-main)', borderRadius: 6, padding: 10, fontSize: 12, lineHeight: 1.5, marginBottom: 14 }}>
                                         {updateDialog.update.body}
                                     </div>
                                 )}
@@ -4580,7 +4674,7 @@ export default function App() {
                                 {!updateDialog.busy && (
                                     <div style={{ color: 'var(--text-muted)', fontSize: 11, marginTop: 12 }}>
                                         {settings.appLanguage === 'en'
-                                            ? `Installed: ${appVersionLabel()}`
+                                            ? `Installed: ${appVersionLabel(true)}`
                                             : `Установлено: ${appVersionLabel()}`}
                                     </div>
                                 )}
@@ -4640,6 +4734,28 @@ export default function App() {
                             onDismiss={() => setEndedPromptTabId(null)}
                         />
                     </>
+                );
+            })()}
+
+            {!isMobileLayout && hariModalTabId !== null && (() => {
+                const modalTab = tabs.find((item) => item.id === hariModalTabId) || activeTab;
+                return (
+                    <HariModal
+                        open
+                        onClose={() => setHariModalTabId(null)}
+                        isEn={settings.appLanguage === 'en'}
+                        tabId={modalTab?.id}
+                        tabName={modalTab?.name || ''}
+                        binding={modalTab?.hari}
+                        captureSource={modalTab?.captureSource}
+                        status={hari.status}
+                        downloadProgress={hari.downloadProgress}
+                        onSave={hari.saveTabHari}
+                        onSetAgentDir={hari.setAgentDir}
+                        onInstallEngine={hari.installEngine}
+                        onUpdateScripts={hari.updateScripts}
+                        onClearLogs={hari.clearLogs}
+                    />
                 );
             })()}
 
@@ -4883,9 +4999,7 @@ export default function App() {
                         onAnki={() => isMobileLayout ? openMobileSettingsPanel('anki') : openSettingsPanel('anki-cards')}
                         onSettings={() => isMobileLayout ? openMobileSettingsPanel('') : openSettingsPanel()}
                     />
-                ) : resolvedWorkspace === "epub" ? (YATSU_READER_AVAILABLE ? (
-                    <YatsuWorkspace language={settings.appLanguage} onHome={() => setActiveWorkspace("hub")} />
-                ) : (
+                ) : resolvedWorkspace === "epub" ? (
                     <EpubWorkspace
                         books={tabs.filter((tab) => tab.mode === "epub")}
                         activeBookTab={activeTab?.mode === "epub" ? activeTab : null}
@@ -4929,7 +5043,7 @@ export default function App() {
                         onOpenCloudSettings={() => isMobileLayout ? openMobileSettingsPanel('drive') : openSettingsPanel("cloud-drive")}
                         onImportStarterBook={(path) => importEpubPath(path)}
                     />
-                )) : resolvedWorkspace === "player" ? (
+                ) : resolvedWorkspace === "player" ? (
                     <PlayerWorkspace
                         language={settings.appLanguage}
                         settings={settings}
@@ -5066,7 +5180,6 @@ export default function App() {
                 ) : (
                 <>
                 <TopBar
-                    openEpubWorkspace={openEpubWorkspace}
                     tabs={textHookerTabs}
                     activeTabId={activeTabId}
                     switchTab={switchTab}
@@ -5098,7 +5211,17 @@ export default function App() {
                     }}
                     openTextSyncSettings={() => openSettingsPanel('text-src')}
                     useClipboard={settings.useClipboard}
-                    toggleClipboard={() => setSettings({ ...settings, useClipboard: !settings.useClipboard })}
+                    toggleClipboard={() => {
+                        const nextVal = !settings.useClipboard;
+                        if (nextVal) recordActiveTabHookSource({ kind: 'clipboard' });
+                        setSettings({ ...settings, useClipboard: nextVal });
+                    }}
+                    hariStatus={hari.status}
+                    openHariModal={openHariModal}
+                    toggleHari={() => {
+                        const toggled = hari.toggleActiveTabHari();
+                        if (!toggled) openHariModal(activeTab?.id);
+                    }}
                     openSearch={() => {
                         setIsSearchOpen(true);
                         setTimeout(() => searchInputRef.current?.focus(), 100);
@@ -5123,7 +5246,7 @@ export default function App() {
                     openSettings={() => openSettingsPanel()}
                     lookupOpen={lookupStack.length > 0}
                     closeLookup={closeLookupStack}
-                    escMenuBlocked={isSearchOpen || isSettingsOpen || isCaptureSourcePickerOpen || Boolean(updateDialog)}
+                    escMenuBlocked={isSearchOpen || isSettingsOpen || isCaptureSourcePickerOpen || hariModalTabId !== null || Boolean(updateDialog)}
                 />
 
                 <div className="reader-row">
@@ -5172,6 +5295,8 @@ export default function App() {
                             color: sharedReading.status[activeTab.id]!.spotlight!.byColor,
                         } : null}
                         scrollToLineRequest={sharedScrollReq}
+                        onLookupToken={touchActive ? runSentenceTokenLookup : undefined}
+                        lookupActive={touchActive && lookupStack.length > 0}
                     />
                 </main>
 
@@ -5253,8 +5378,8 @@ export default function App() {
                         ankiDeck={resolvedWorkspace === "player" ? (settings.playerAnkiDeck || settings.ankiDeck)
                             : (resolvedWorkspace === "texthooker" || resolvedWorkspace === "epub") ? (activeTab?.ankiDeck || settings.ankiDeck) : settings.ankiDeck}
                         onClose={() => setLookupStack([])}
-                        onSentenceLookup={isMobileLayout ? runSentenceTokenLookup : undefined}
-                        verticalContext={isMobileLayout && (
+                        onSentenceLookup={isMobileLayout || touchActive ? runSentenceTokenLookup : undefined}
+                        verticalContext={(isMobileLayout || touchActive) && (
                             resolvedWorkspace === "epub" && activeTab?.mode === "epub"
                                 ? resolveEpubOrientation(
                                     activeTab.epub?.language || "en",
@@ -5267,6 +5392,12 @@ export default function App() {
                     />
                 )}
             </div>
+            {touchActive && !isMobileLayout && mobileLookupNotice && (
+                <div className="touch-lookup-notice" role="status">{mobileLookupNotice}</div>
+            )}
+            {touchActive && !isMobileLayout && resolvedWorkspace === "epub" && lookupStack.length === 0 && !isSettingsOpen && (
+                <TouchMenuButton language={settings.appLanguage === 'en' ? 'en' : 'ru'} />
+            )}
 
         </div>
     );

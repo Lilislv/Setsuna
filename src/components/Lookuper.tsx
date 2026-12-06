@@ -13,6 +13,7 @@ import { getTranslator } from "../utils/i18n";
 import { CaptureSourceBinding } from "../utils/constants";
 import { selectActiveLookupResult } from '../utils/lookupResults';
 import { isMobilePlatform } from '../utils/platform';
+import { isTapGesture, isTouchModeActive, useTouchMode } from '../utils/touchMode';
 import { withReadableCyrillic } from '../utils/cyrillicFace';
 import { TokenizedLine } from './TextContainer';
 import { audioPreviewUrl, resolveDictionaryAudio } from '../utils/dictionaryAudio';
@@ -1294,6 +1295,7 @@ export default function Lookuper({ stack = [], onAppend, onReplace, onReplaceAt,
       }
   }, [stack, settings?.autoPlayAudio, settings?.dictionaryAudioSource, settings?.localAudioDatabasePath, settings?.localAudioPreferredSource]);
 
+  const touchMode = useTouchMode();
   const scanPointer = useRef<{ x: number; y: number } | null>(null);
   const scanLive = useRef({ settings, stack, onReplace, onReplaceAt });
   scanLive.current = { settings, stack, onReplace, onReplaceAt };
@@ -1327,6 +1329,7 @@ export default function Lookuper({ stack = [], onAppend, onReplace, onReplaceAt,
               const noDictionaries = entries.length === 0 && !popup && !(current.settings?.dictionaries?.length);
               const data: LookupData = { rect: point.rect, entries, word, sentence: parent?.playerScene ? parent.sentence : sentence, playerScene: sceneContext, source: parent?.source,
                   screenPoint: parent?.screenPoint, externalScreenshot: parent?.externalScreenshot, noDictionaries };
+              if (isTouchModeActive() && unit === 'codePoint' && entries.length && !parent?.playerScene) data.match = { start, length };
               if (popup) current.onReplaceAt?.(popupIndex, data);
               else current.onReplace?.(data);
           };
@@ -1395,6 +1398,31 @@ export default function Lookuper({ stack = [], onAppend, onReplace, onReplaceAt,
           scanPointer.current = { x: event.clientX, y: event.clientY };
           queue.request(point);
       };
+      // Touch mode: a finger tap on scannable text looks it up, as Shift+hover
+      // does with a mouse. Scrolls, swipes and long presses are not taps.
+      let tapStart: { id: number; x: number; y: number; at: number } | null = null;
+      const handlePointerDown = (event: PointerEvent) => {
+          tapStart = event.pointerType === 'touch' && event.isPrimary
+              ? { id: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now() }
+              : null;
+      };
+      const handlePointerUp = (event: PointerEvent) => {
+          const start = tapStart;
+          tapStart = null;
+          if (!start || event.pointerId !== start.id || !isTouchModeActive()) return;
+          if (!isTapGesture(event.clientX - start.x, event.clientY - start.y, performance.now() - start.at)) return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (!target || target.closest('a, label, [role="button"], .lookup-word, .dict-mobile-context')) return;
+          const point = findHoverTextPoint(event.clientX, event.clientY);
+          if (!point) return;
+          scanPointer.current = { x: event.clientX, y: event.clientY };
+          queue.request(null);
+          queue.request(point);
+      };
+      const handlePointerCancel = () => { tapStart = null; };
+      window.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
+      window.addEventListener('pointerup', handlePointerUp, { capture: true, passive: true });
+      window.addEventListener('pointercancel', handlePointerCancel, { capture: true, passive: true });
       window.addEventListener('mousedown', handleMouseDown, { capture: true });
       window.addEventListener('mousemove', handleMouseMove);
       window.addEventListener('keydown', handleKeyDown, { capture: true });
@@ -1402,6 +1430,9 @@ export default function Lookuper({ stack = [], onAppend, onReplace, onReplaceAt,
       window.addEventListener('blur', handleBlur);
       return () => {
           queue.dispose();
+          window.removeEventListener('pointerdown', handlePointerDown, { capture: true });
+          window.removeEventListener('pointerup', handlePointerUp, { capture: true });
+          window.removeEventListener('pointercancel', handlePointerCancel, { capture: true });
           window.removeEventListener('mousedown', handleMouseDown, { capture: true });
           window.removeEventListener('mousemove', handleMouseMove);
           window.removeEventListener('keydown', handleKeyDown, { capture: true });
@@ -1508,7 +1539,7 @@ export default function Lookuper({ stack = [], onAppend, onReplace, onReplaceAt,
   // the text it was opened from); use the bottom sheet there as on phones.
   const isLookupOnlyWindow = typeof window !== 'undefined' && /(jl-popup|lookup-window)/.test(window.location.pathname);
   const isCompactWindow = typeof window !== 'undefined' && !isLookupOnlyWindow && (window.innerWidth < 640 || window.innerHeight < 480);
-  const isMobileSheet = isMobilePlatform() || isCompactWindow;
+  const isMobileSheet = isMobilePlatform() || isCompactWindow || (touchMode && !isLookupOnlyWindow);
   // Vertical text with its sentence card: dictionary on the left, the sentence
   // stays readable in a tall column on the right (tate reads right to left).
   const isSideSheet = isMobileSheet && verticalContext && Boolean(onSentenceLookup);

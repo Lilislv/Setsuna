@@ -617,19 +617,103 @@ fn resumable_next_offset(range: Option<&str>) -> u64 {
         .unwrap_or(0)
 }
 
+fn sqlite_sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn dictionary_effective_size(path: &Path) -> u64 {
+    let main_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let wal_size = std::fs::metadata(sqlite_sidecar(path, "-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    main_size.saturating_add(wal_size)
+}
+
+async fn query_resumable_upload_offset(
+    client: &reqwest::Client,
+    url: &str,
+    file_len: u64,
+) -> Result<u64, String> {
+    let response = client
+        .put(url)
+        .header("Content-Length", "0")
+        .header("Content-Range", format!("bytes */{}", file_len))
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .map_err(|error| format!("Failed to query dictionary upload state: {}", error.without_url()))?;
+
+    if response.status().is_success() {
+        return Ok(file_len);
+    }
+    if response.status().as_u16() == 308 {
+        return Ok(resumable_next_offset(
+            response
+                .headers()
+                .get("range")
+                .and_then(|value| value.to_str().ok()),
+        )
+        .min(file_len));
+    }
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("Google Drive upload session expired. Start the upload again.".to_string());
+    }
+
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    Err(format!(
+        "Failed to query dictionary upload state: {} - {}",
+        status, body
+    ))
+}
+
 #[tauri::command]
 fn get_dictionary_storage_info(
     state: State<'_, AppState>,
 ) -> Result<DictionaryStorageInfo, String> {
     let path = state.db_path.clone();
-    let size = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let size = dictionary_effective_size(&path);
     Ok(DictionaryStorageInfo {
         path: path.to_string_lossy().into_owned(),
         size,
         available_bytes: available_space_for_path(&path),
     })
+}
+
+#[tauri::command]
+async fn prepare_dictionary_for_upload(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DictionaryStorageInfo, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<DictionaryStorageInfo, String> {
+        if !db_path.exists() {
+            return Err("Dictionary database does not exist yet.".to_string());
+        }
+        let _exclusive = database_access::replacing_blocking(Duration::from_secs(3))?;
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().map_err(|_| "DB lock error".to_string())?;
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(|e| format!("Failed to checkpoint dictionary database: {e}"))?;
+        if busy != 0 {
+            return Err("Dictionary database is busy; try again after the current lookup or import finishes.".to_string());
+        }
+        drop(conn);
+        let size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            return Err("Dictionary database is empty.".to_string());
+        }
+        Ok(DictionaryStorageInfo {
+            path: db_path.to_string_lossy().into_owned(),
+            size,
+            available_bytes: available_space_for_path(&db_path),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -645,9 +729,20 @@ async fn upload_db_to_drive(
     if !db_path.exists() {
         return Err("Dictionary database does not exist yet.".to_string());
     }
-    {
-        let conn = state.db.lock().map_err(|_| "DB lock error".to_string())?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    let wal_has_data = std::fs::metadata(sqlite_sidecar(&db_path, "-wal"))
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    if wal_has_data {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let _exclusive = database_access::replacing_blocking(Duration::from_secs(3))?;
+            let state = app_clone.state::<AppState>();
+            let conn = state.db.lock().map_err(|_| "DB lock error".to_string())?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
 
     let mut file = tokio::fs::File::open(&db_path)
@@ -658,7 +753,14 @@ async fn upload_db_to_drive(
         .await
         .map_err(|e| format!("Failed to inspect dictionary database: {}", e))?
         .len();
-    let client = crate::http_client::client();
+    if file_len == 0 {
+        return Err("Dictionary database is empty.".to_string());
+    }
+    let client = crate::http_client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     emit_drive_progress(&app, "upload", 0, file_len);
 
     if !url.contains("uploadType=resumable") && !url.contains("upload_id=") {
@@ -671,7 +773,7 @@ async fn upload_db_to_drive(
             .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await
-            .map_err(|e| format!("Failed to upload dictionary database: {}", e))?;
+            .map_err(|e| format!("Failed to upload dictionary database: {}", e.without_url()))?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -699,9 +801,8 @@ async fn upload_db_to_drive(
         let mut attempts = 0_u8;
         loop {
             attempts += 1;
-            let response = client
+            let result = client
                 .put(&url)
-                .bearer_auth(&token)
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Length", amount.to_string())
                 .header(
@@ -710,34 +811,70 @@ async fn upload_db_to_drive(
                 )
                 .body(chunk.clone())
                 .send()
-                .await
-                .map_err(|error| format!("Failed to upload dictionary chunk: {}", error))?;
-            if response.status().is_success() {
-                offset = file_len;
-                break;
-            }
-            if response.status().as_u16() == 308 {
-                let confirmed = resumable_next_offset(
-                    response
-                        .headers()
-                        .get("range")
-                        .and_then(|value| value.to_str().ok()),
-                )
-                .min(file_len);
-                if confirmed > offset {
-                    offset = confirmed;
+                .await;
+            match result {
+                Ok(response) if response.status().is_success() => {
+                    offset = file_len;
                     break;
                 }
-                if attempts < 4 {
-                    continue;
+                Ok(response) if response.status().as_u16() == 308 => {
+                    let confirmed = resumable_next_offset(
+                        response
+                            .headers()
+                            .get("range")
+                            .and_then(|value| value.to_str().ok()),
+                    )
+                    .min(file_len);
+                    if confirmed > offset {
+                        offset = confirmed;
+                        break;
+                    }
+                    if attempts >= 4 {
+                        return Err(
+                            "Google Drive did not accept the current dictionary chunk.".to_string(),
+                        );
+                    }
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let retryable = status.is_server_error() || status.as_u16() == 429;
+                    let body = response.text().await.unwrap_or_default();
+                    if retryable && attempts < 4 {
+                        tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
+                        if let Ok(confirmed) =
+                            query_resumable_upload_offset(&client, &url, file_len).await
+                        {
+                            if confirmed > offset {
+                                offset = confirmed;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    return Err(format!(
+                        "Dictionary database upload failed: {} - {}",
+                        status, body
+                    ));
+                }
+                Err(error) if attempts < 4 => {
+                    let _ = error;
+                    tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
+                    if let Ok(confirmed) =
+                        query_resumable_upload_offset(&client, &url, file_len).await
+                    {
+                        if confirmed > offset {
+                            offset = confirmed;
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Failed to upload dictionary chunk: {}",
+                        error.without_url()
+                    ));
                 }
             }
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "Dictionary database upload failed: {} - {}",
-                status, body
-            ));
         }
         emit_drive_progress(&app, "upload", offset, file_len);
     }
@@ -795,7 +932,7 @@ async fn download_db_from_drive(
         validation.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;").map_err(|e| e.to_string())?;
         drop(validation);
         let state = worker_app.state::<AppState>();
-        let _exclusive = database_access::replacing()?;
+        let _exclusive = database_access::replacing_blocking(Duration::from_secs(3))?;
         let mut conn = state.db.lock().map_err(|_| "DB lock error")?;
         replace_mobile_database(&mut conn, &db_path, &temp_path)
     }).await.map_err(|e| format!("Dictionary restore worker failed: {e}"))??;
@@ -810,9 +947,15 @@ fn replace_mobile_database(conn: &mut Connection, db_path: &Path, temp_path: &Pa
     // A failed earlier restore must never have its only backup overwritten.
     if rollback.exists() { return Err("A previous dictionary rollback file exists; the current database was left unchanged.".into()); }
     *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(sqlite_sidecar(db_path, suffix));
+    }
     let result = (|| -> Result<Connection, String> {
         std::fs::rename(db_path, &rollback).map_err(|e| e.to_string())?;
         std::fs::rename(temp_path, db_path).map_err(|e| e.to_string())?;
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(sqlite_sidecar(db_path, suffix));
+        }
         let replacement = Connection::open(db_path).map_err(|e| e.to_string())?;
         core::database::configure_connection(&replacement)?;
         Ok(replacement)
@@ -1247,6 +1390,7 @@ pub fn run() {
             dictionary_engine::scan_cursor,
             start_oauth_server,
             get_dictionary_storage_info,
+            prepare_dictionary_for_upload,
             upload_db_to_drive,
             download_db_from_drive,
             get_windows_device_name,

@@ -144,6 +144,20 @@ const DETAILS: Record<string, Detail> = {
         en: ["The archive holds finished or dropped tabs: gone from the main list, lines and stats kept.", "Archived tabs open read-only; right-click to bring one back."],
     },
     "menu.sources": { ru: SOURCES_RU, en: SOURCES_EN },
+    "menu.hari": {
+        ru: [
+            "Hari (針 — «игла») — встроенный в Setsuna хукер визуальных новелл на движке Agent / Frida. Тебе не нужно отдельно запускать Agent и настраивать WebSocket.",
+            "• Привязка работает контекстуально для каждой вкладки (как колода Anki): выбери .exe игры и .js-скрипт один раз.",
+            "• Как только игра откроется, Hari сама подключится к процессу и начнёт передавать реплики (включая фуригану, если скрипт её отдаёт).",
+            "• В верхней панели появится значок 針 с текущим статусом: подключена, не открыт exe, не найден скрипт или выключена.",
+        ],
+        en: [
+            "Hari (針, “needle”) is Setsuna's built-in VN text hooker powered by headless Agent / Frida — no external window or WebSocket setup needed.",
+            "• Bindings are contextual per tab (just like Anki decks): pick the game's .exe and hook script once for each tab.",
+            "• Whenever you launch the game, Hari attaches automatically and streams lines straight into the active tab.",
+            "• The top bar switches to 針 showing live status: connected, exe not open, script missing, or off.",
+        ],
+    },
     "menu.capture": {
         ru: [
             "Привязывает к вкладке окно игры. После этого кнопка «+ с камерой» в словаре снимает скриншот именно этого окна, даже если сейчас на переднем плане Setsuna.",
@@ -307,6 +321,22 @@ const DETAILS: Record<string, Detail> = {
     "settings.jl-main": {
         ru: ["Flow — окно поверх игры с последней строкой.", "• Шрифт, размер, прозрачность и отступы окна.", "• Как открывать словарь: клик по слову или наведение с задержкой.", "• Прятать словарь, когда приходит новая строка, чтобы он не закрывал текст."],
         en: ["Flow is the window over the game with the latest line.", "• Font, size, transparency and padding.", "• How to open the dictionary: click a word or hover with a delay.", "• Hide the dictionary when a new line arrives."],
+    },
+    "settings.jl-bubble": {
+        ru: [
+            "Пока ты ничего не лукапишь, Flow может свернуться в маленький пузырь 刹: окно перестаёт перекрывать игру, и клики и касания снова идут в неё. Тап или клик по пузырю возвращает Flow.",
+            "• «Сворачивать в пузырь»: только в сенсорном режиме, всегда или никогда. «Никогда» выключает функцию совсем.",
+            "• «Через сколько без лукапов»: сколько секунд ждать. Пока открыт словарь или над окном мышь, Flow не сворачивается.",
+            "• «Где пузырь»: на месте окна (в его углу, и окно открывается вокруг пузыря) или своё место (пузырь запоминает, куда его перетащили, а окно открывается там, где было).",
+            "То же самое есть в самом Flow, в меню ◐.",
+        ],
+        en: [
+            "While you are not looking words up, Flow can fold into a small 刹 bubble: the window stops covering the game, and clicks and taps go to the game again. Tap or click the bubble to bring Flow back.",
+            "• \"Fold into a bubble\": in touch mode only, always, or never. \"Never\" turns it off completely.",
+            "• \"Fold after\": how many seconds to wait. Flow does not fold while the dictionary is open or the mouse is over it.",
+            "• \"Bubble position\": where the window is (in its corner, and Flow opens around the bubble) or its own place (the bubble remembers where you dragged it, and Flow opens where it was).",
+            "The same options are in Flow itself, in the ◐ menu.",
+        ],
     },
     "settings.lookup-win": {
         ru: [

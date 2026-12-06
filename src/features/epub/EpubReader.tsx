@@ -10,6 +10,8 @@ import {
     type MouseEvent as ReactMouseEvent,
     type TouchEvent as ReactTouchEvent,
 } from "react";
+import { useTouchMode } from "../../utils/touchMode";
+import { findHoverTextPoint } from "../../utils/hoverScan";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { AppSettings } from "../../components/SettingsModal";
@@ -683,6 +685,11 @@ export default function EpubReader({
     }, [isMobile, settings.lookupHotkey]);
 
     const lookupActive = Boolean(lookupOpen) || lookupKeyHeld;
+    // Desktop touch mode: no hover, so a tap on an empty spot shows the bars
+    // (a tap on text is a lookup) and swipes turn pages as on the phone.
+    const touchInput = useTouchMode() && !isMobile;
+    const [touchChrome, setTouchChrome] = useState(false);
+    useEffect(() => { if (!touchInput) setTouchChrome(false); }, [touchInput]);
 
     const evaluateHoverZones = useCallback((clientX: number, clientY: number, suppressChrome: boolean, forceTop = false) => {
         const stage = stageRef.current;
@@ -872,8 +879,8 @@ export default function EpubReader({
         }, CHROME_HIDE_DELAY_MS);
     }, [isMobile]);
 
-    const topChromeVisible = !zenMode && !lookupActive && !escMenuOpen && ((isMobile && !immersive) || topHover || orientationMenuOpen || tocOpen || appearanceOpen || searchOpen);
-    const bottomChromeVisible = !zenMode && !lookupActive && !escMenuOpen && !sentenceSelectMode && ((isMobile && !immersive) || bottomHover || autoscrollActive || positionFrozen);
+    const topChromeVisible = !zenMode && !lookupActive && !escMenuOpen && ((isMobile && !immersive) || (touchInput && touchChrome) || topHover || orientationMenuOpen || tocOpen || appearanceOpen || searchOpen);
+    const bottomChromeVisible = !zenMode && !lookupActive && !escMenuOpen && !sentenceSelectMode && ((isMobile && !immersive) || (touchInput && touchChrome) || bottomHover || autoscrollActive || positionFrozen);
 
     // Smart reading timer with lookup-aware idle auto-pause
     useEffect(() => {
@@ -2245,9 +2252,11 @@ export default function EpubReader({
             }
             if (isMobile && !hadOpenPopover && !tocOpen && !lookupOpen) {
                 onToggleImmersive?.();
+            } else if (touchInput && !hadOpenPopover && !tocOpen && !lookupOpen && !findHoverTextPoint(event.clientX, event.clientY)) {
+                setTouchChrome((visible) => !visible);
             }
         }
-    }, [chapters, appearanceOpen, searchOpen, tocOpen, lookupOpen, isMobile, isPaged, isVertical, turnPage, onToggleImmersive, selectionPill, sentenceSelectMode, sentenceCtxMenu, chapterSentenceData, settingReadingPoint, paragraphs, handleSaveReadingPoint, audiobookMedia, chapterIndex]);
+    }, [chapters, appearanceOpen, searchOpen, tocOpen, lookupOpen, isMobile, touchInput, isPaged, isVertical, turnPage, onToggleImmersive, selectionPill, sentenceSelectMode, sentenceCtxMenu, chapterSentenceData, settingReadingPoint, paragraphs, handleSaveReadingPoint, audiobookMedia, chapterIndex]);
 
     const handleSurfaceContextMenu = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
         if (isMobile) return;
@@ -2273,18 +2282,18 @@ export default function EpubReader({
     const isSwipePaged = isHorizontalPaged || (isVertical && isPaged);
 
     const handleSurfaceTouchStart = useCallback((event: ReactTouchEvent<HTMLDivElement>) => {
-        if (!isMobile || !isSwipePaged || event.touches.length !== 1) {
+        if (!(isMobile || touchInput) || !isSwipePaged || event.touches.length !== 1) {
             swipeStartRef.current = null;
             return;
         }
         const touch = event.touches[0];
         swipeStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() };
-    }, [isMobile, isSwipePaged]);
+    }, [isMobile, touchInput, isSwipePaged]);
 
     const handleSurfaceTouchEnd = useCallback((event: ReactTouchEvent<HTMLDivElement>) => {
         const start = swipeStartRef.current;
         swipeStartRef.current = null;
-        if (!start || !isMobile || !isSwipePaged || event.changedTouches.length !== 1) return;
+        if (!start || !(isMobile || touchInput) || !isSwipePaged || event.changedTouches.length !== 1) return;
         const touch = event.changedTouches[0];
         const dx = touch.clientX - start.x;
         const dy = touch.clientY - start.y;
@@ -2298,7 +2307,7 @@ export default function EpubReader({
                 turnPage(dx < 0 ? 1 : -1);
             }
         }
-    }, [isMobile, isSwipePaged, isVertical, turnPage]);
+    }, [isMobile, touchInput, isSwipePaged, isVertical, turnPage]);
 
     const handleMobileTokenTap = useCallback(
         (paragraphIndex: number) =>

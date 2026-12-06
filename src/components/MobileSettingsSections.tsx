@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { appVersionLabel } from "../utils/appVersion";
+import { appVersionDetail, appVersionLabel } from "../utils/appVersion";
+import { UpdateChannelSettings } from "./UpdateChannelSettings";
 import SettingsMangaOcr from "../features/manga/SettingsMangaOcr";
 import type { AppSettings, TextReplacement } from "./SettingsModal";
 
@@ -963,7 +964,7 @@ export function MobileUpdatesSettings({
             <div className="mobile-section-title">{isEn ? "App version & updates" : "Версия и обновления"}</div>
             <div className="mobile-setting-row">
                 <span>{isEn ? "Current version" : "Текущая версия"}</span>
-                <b>{appVersionLabel()}</b>
+                <b title={appVersionDetail() ?? undefined}>{appVersionLabel(isEn)}</b>
             </div>
             <label className="mobile-setting-row">
                 <span>{isEn ? "Check for updates on startup" : "Проверять обновления при запуске"}</span>
@@ -973,6 +974,12 @@ export function MobileUpdatesSettings({
                     onChange={(e) => updateSetting("updateAutoCheck", e.target.checked)}
                 />
             </label>
+            <UpdateChannelSettings
+                channel={settings.updateChannel}
+                isEn={isEn}
+                onChange={(channel) => updateSetting("updateChannel", channel)}
+                variant="mobile"
+            />
             <button
                 type="button"
                 className="mobile-action primary"

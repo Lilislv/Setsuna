@@ -22,6 +22,7 @@ interface AppMenuTile {
     label: string;
     hint?: string;
     icon: ReactNode;
+    iconTone?: 'connected' | 'connecting' | 'warning' | 'error' | 'off';
     onSelect: () => void;
 }
 

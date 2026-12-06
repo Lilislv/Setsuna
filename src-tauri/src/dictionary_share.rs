@@ -378,10 +378,24 @@ pub(crate) async fn share_dictionaries(
     names: Vec<String>,
     title: String,
 ) -> Result<serde_json::Value, String> {
+    let count = names.len().max(1);
+    let result = share_dictionaries_inner(&app, token, names, title).await;
+    if result.is_err() {
+        emit_step(&app, "share", "", count, count, 0.0, "Failed");
+    }
+    result
+}
+
+async fn share_dictionaries_inner(
+    app: &tauri::AppHandle,
+    token: String,
+    names: Vec<String>,
+    title: String,
+) -> Result<serde_json::Value, String> {
     if names.is_empty() {
         return Err("Choose at least one dictionary".into());
     }
-    let source = crate::get_data_path(&app, "dictionary.db")?;
+    let source = crate::get_data_path(app, "dictionary.db")?;
     let label = title.trim().to_string();
     let count = names.len();
     let client = crate::http_client::builder()
@@ -389,7 +403,7 @@ pub(crate) async fn share_dictionaries(
         .build()
         .map_err(|e| e.to_string())?;
 
-    emit_step(&app, "share", &label, 1, count, 0.0, "Checking Google Drive...");
+    emit_step(app, "share", &label, 1, count, 0.0, "Checking Google Drive...");
     let existing = list_drive_parts(&client, &token).await?;
     let mut entries: Vec<ShareEntry> = Vec::new();
     let mut uploaded_bytes = 0u64;
@@ -407,15 +421,15 @@ pub(crate) async fn share_dictionaries(
         if let Some(part) = existing.get(&key) {
             // Unchanged since it was last shared: reuse the uploaded part.
             reused += 1;
-            emit_step(&app, "share", name, step, count, 100.0, "Already on Google Drive");
+            emit_step(app, "share", name, step, count, 100.0, "Already on Google Drive");
             entries.push(ShareEntry { name: name.clone(), rows, size_bytes: part.size, file: part.id.clone() });
             continue;
         }
         // Only one dictionary is packed at a time, and its files are deleted
         // as soon as it is uploaded.
-        let pack = temp_path(&app, "share-part.db")?;
-        let packed = temp_path(&app, "share-part.db.xz")?;
-        emit_step(&app, "share", name, step, count, 0.0, "Collecting dictionaries...");
+        let pack = temp_path(app, "share-part.db")?;
+        let packed = temp_path(app, "share-part.db.xz")?;
+        emit_step(app, "share", name, step, count, 0.0, "Collecting dictionaries...");
         let (pack2, packed2, source2, name2, app2) = (pack.clone(), packed.clone(), source.clone(), name.clone(), app.clone());
         let size = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
             build_pack(&source2, &pack2, std::slice::from_ref(&name2))?;
@@ -453,7 +467,7 @@ pub(crate) async fn share_dictionaries(
         let uploaded = upload_file(&client, &token, metadata, &packed, "application/x-xz", |sent, total| {
             if last.elapsed() >= Duration::from_millis(250) || sent == total {
                 last = Instant::now();
-                emit_step(&app, "share", name, step, count, 40.0 + sent as f64 / total.max(1) as f64 * 58.0, "Uploading to Google Drive...");
+                emit_step(app, "share", name, step, count, 40.0 + sent as f64 / total.max(1) as f64 * 58.0, "Uploading to Google Drive...");
             }
         })
         .await;
@@ -468,7 +482,7 @@ pub(crate) async fn share_dictionaries(
     }
 
     let manifest = ShareManifest { setsuna: 3, title: label.clone(), dictionaries: entries.clone() };
-    let manifest_path = temp_path(&app, "share-manifest.json")?;
+    let manifest_path = temp_path(app, "share-manifest.json")?;
     std::fs::write(&manifest_path, serde_json::to_vec(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let shown = if label.is_empty() { "Setsuna".to_string() } else { label.clone() };
     let description = format!("Setsuna dictionaries: {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
@@ -478,12 +492,12 @@ pub(crate) async fn share_dictionaries(
         "description": description.chars().take(2000).collect::<String>(),
         "appProperties": { "setsunaShare": "1" },
     });
-    emit_step(&app, "share", &label, count, count, 99.0, "Uploading to Google Drive...");
+    emit_step(app, "share", &label, count, count, 99.0, "Uploading to Google Drive...");
     let created = upload_file(&client, &token, metadata, &manifest_path, "application/json", |_, _| {}).await;
     let _ = std::fs::remove_file(&manifest_path);
     let manifest_id = created?;
     make_public(&client, &token, &manifest_id).await?;
-    emit_step(&app, "share", &label, count, count, 100.0, "Done");
+    emit_step(app, "share", &label, count, count, 100.0, "Done");
     let total: u64 = entries.iter().map(|e| e.size_bytes).sum();
     Ok(json!({
         "code": manifest_id,
@@ -691,7 +705,9 @@ fn unpack_file(from: &Path, to: &Path) -> Result<(), String> {
     output.flush().map_err(|e| e.to_string())
 }
 
-/// Downloads, unpacks and imports one pack part, then deletes its temporary files.
+/// Downloads, unpacks and imports one pack part within a continuous batch, then
+/// deletes its temporary files. Progress stays under `operation: "download"`
+/// across all `count` items without clearing or rebuilding indexes per item.
 async fn install_part(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
@@ -700,8 +716,8 @@ async fn install_part(
     name: &str,
     index: usize,
     count: usize,
+    drop_indexes_now: bool,
 ) -> Result<usize, String> {
-    // Unique names per part: the importer ignores a repeated path for 10 s.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let packed = temp_path(app, &format!("received-{stamp}-{index}.pack"))?;
     let pack = temp_path(app, &format!("received-{stamp}-{index}.db"))?;
@@ -721,8 +737,12 @@ async fn install_part(
         let _ = std::fs::remove_file(&pack);
         return Err(error);
     }
-    let result = crate::dictionary_import::import_dictionaries(app.clone(), vec![pack.to_string_lossy().into_owned()]).await;
+    emit_step(app, "download", name, index, count, 82.0, "Saving dictionary...");
+    let result = crate::dictionary_import::import_shared_pack_part(app.clone(), pack.clone(), drop_indexes_now).await;
     let _ = std::fs::remove_file(&pack);
+    if result.is_ok() {
+        emit_step(app, "download", name, index, count, 98.0, "Saving dictionary...");
+    }
     result
 }
 
@@ -732,10 +752,27 @@ pub(crate) async fn receive_shared_dictionaries(
     code: String,
     names: Option<Vec<String>>,
 ) -> Result<usize, String> {
+    let result = receive_shared_dictionaries_inner(&app, code, names).await;
+    if result.is_err() {
+        emit_step(&app, "download", "", 1, 1, 0.0, "Failed");
+    }
+    result
+}
+
+async fn receive_shared_dictionaries_inner(
+    app: &tauri::AppHandle,
+    code: String,
+    names: Option<Vec<String>>,
+) -> Result<usize, String> {
     let id = parse_share_code(&code).ok_or("SHARE_CODE_INVALID")?;
     let client = download_client()?;
-    match inspect_pack(&client, &id).await? {
-        PackInfo::Legacy => install_part(&app, &client, &id, None, "Google Drive", 1, 1).await,
+    let mut imported_any = false;
+    let outcome: Result<(usize, String, usize), String> = match inspect_pack(&client, &id).await? {
+        PackInfo::Legacy => {
+            imported_any = true;
+            let added = install_part(app, &client, &id, None, "Google Drive", 1, 1, true).await?;
+            Ok((added, "Google Drive".to_string(), 1))
+        }
         PackInfo::V2 { body_start, manifest } => {
             let chosen: Vec<PackEntry> = manifest
                 .dictionaries
@@ -747,10 +784,25 @@ pub(crate) async fn receive_shared_dictionaries(
             }
             let count = chosen.len();
             let mut added = 0usize;
+            let mut last_name = String::new();
             for (index, entry) in chosen.iter().enumerate() {
-                added += install_part(&app, &client, &id, Some((body_start + entry.offset, entry.size)), &entry.name, index + 1, count).await?;
+                last_name = entry.name.clone();
+                if index == 0 {
+                    imported_any = true;
+                }
+                added += install_part(
+                    app,
+                    &client,
+                    &id,
+                    Some((body_start + entry.offset, entry.size)),
+                    &entry.name,
+                    index + 1,
+                    count,
+                    index == 0,
+                )
+                .await?;
             }
-            Ok(added)
+            Ok((added, last_name, count))
         }
         PackInfo::V3(manifest) => {
             let chosen: Vec<ShareEntry> = manifest
@@ -763,11 +815,41 @@ pub(crate) async fn receive_shared_dictionaries(
             }
             let count = chosen.len();
             let mut added = 0usize;
+            let mut last_name = String::new();
             for (index, entry) in chosen.iter().enumerate() {
                 let part = parse_share_code(&entry.file).ok_or("The shared list is damaged")?;
-                added += install_part(&app, &client, &part, None, &entry.name, index + 1, count).await?;
+                last_name = entry.name.clone();
+                if index == 0 {
+                    imported_any = true;
+                }
+                added += install_part(
+                    app,
+                    &client,
+                    &part,
+                    None,
+                    &entry.name,
+                    index + 1,
+                    count,
+                    index == 0,
+                )
+                .await?;
             }
+            Ok((added, last_name, count))
+        }
+    };
+
+    match outcome {
+        Ok((added, last_name, count)) => {
+            emit_step(app, "download", &last_name, count, count, 99.0, "Building lookup indexes...");
+            crate::dictionary_import::finish_shared_pack_import(app.clone()).await?;
+            emit_step(app, "download", &last_name, count, count, 100.0, "Done");
             Ok(added)
+        }
+        Err(error) => {
+            if imported_any {
+                let _ = crate::dictionary_import::finish_shared_pack_import(app.clone()).await;
+            }
+            Err(error)
         }
     }
 }

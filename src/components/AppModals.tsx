@@ -64,6 +64,8 @@ const IMPORT_STATUS_RU: Record<string, string> = {
     'Waiting for dictionary database...': 'Жду базу словарей…',
     'Import complete': 'Готово',
     'Collecting dictionaries...': 'Собираю словари…',
+    'Checking Google Drive...': 'Проверяю Google Drive…',
+    'Already on Google Drive': 'Уже на Google Drive',
     'Compressing...': 'Сжимаю…',
     'Uploading to Google Drive...': 'Загружаю на Google Drive…',
     'Downloading...': 'Скачиваю…',
@@ -126,8 +128,9 @@ export const ImportProgressModal = ({ jsonProgress, dictProgress, language = 'ru
         if (!en) status = IMPORT_STATUS_RU[status] || status;
         details = p.operation === 'share' || p.operation === 'download' || p.operation === 'repair'
             ? [
-                [p.operation === 'share' ? (en ? 'Pack' : 'Пакет') : p.operation === 'repair' ? (en ? 'Database' : 'База') : (en ? 'Source' : 'Источник'), String(p.dict_name || '')],
-                [en ? 'Progress' : 'Готово', `${Math.floor(Math.max(0, Math.min(100, local)))}%`],
+                [p.operation === 'share' ? (en ? 'Pack' : 'Пакет') : p.operation === 'repair' ? (en ? 'Database' : 'База') : (en ? 'Dictionary' : 'Словарь'), String(p.dict_name || '')],
+                ...(count > 1 ? [[en ? 'In the batch' : 'В очереди', `${index} ${en ? 'of' : 'из'} ${count}`] as [string, string]] : []),
+                [en ? 'This item' : 'Этот пункт', `${Math.floor(Math.max(0, Math.min(100, local)))}%`],
             ]
             : [
                 [en ? 'Dictionary' : 'Словарь', String(p.dict_name || '')],

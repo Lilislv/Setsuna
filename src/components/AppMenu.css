@@ -532,6 +532,38 @@
     border-radius: 10px;
     background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
     color: var(--accent-blue);
+    transition: background-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+}
+
+.app-menu-tile-icon.is-tone-connected {
+    border-radius: 50%;
+    background: color-mix(in srgb, #4caf50 20%, transparent);
+    color: #4caf50;
+    box-shadow: 0 0 0 2px color-mix(in srgb, #4caf50 28%, transparent);
+}
+
+.app-menu-tile-icon.is-tone-connecting {
+    border-radius: 50%;
+    background: var(--accent-blue);
+    color: #fff;
+}
+
+.app-menu-tile-icon.is-tone-warning {
+    border-radius: 50%;
+    background: color-mix(in srgb, #e0a83a 20%, transparent);
+    color: #e0a83a;
+}
+
+.app-menu-tile-icon.is-tone-error {
+    border-radius: 50%;
+    background: color-mix(in srgb, #e05a5a 20%, transparent);
+    color: #e05a5a;
+}
+
+.app-menu-tile-icon.is-tone-off {
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+    color: var(--text-muted);
 }
 
 .app-menu-tile-icon svg { width: 18px; height: 18px; }
@@ -783,6 +815,75 @@
 
 .reader-island-source.is-active { --source-color: #4caf50; }
 .reader-island-source.is-pending .reader-island-dot { animation: fast-blink 0.8s infinite; }
+
+.reader-island-source.is-hari {
+    gap: 6px;
+    padding: 0 11px 0 9px;
+}
+
+.reader-island-hari-icon {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--source-color) 16%, transparent);
+    color: var(--source-color);
+    transition: background-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+}
+
+.reader-island-source.is-hari-connected {
+    --source-color: #4caf50;
+    color: var(--text-main) !important;
+}
+
+.reader-island-source.is-hari-connected .reader-island-hari-icon {
+    box-shadow: 0 0 0 2px color-mix(in srgb, #4caf50 26%, transparent);
+}
+
+.reader-island-source.is-hari-connecting {
+    --source-color: var(--accent-blue);
+    color: var(--text-main) !important;
+}
+
+.reader-island-source.is-hari-connecting .reader-island-hari-icon {
+    animation: fast-blink 0.9s infinite;
+}
+
+.reader-island-source.is-hari-exe_not_open {
+    --source-color: #e0a83a;
+    color: #e6b85c !important;
+}
+
+.reader-island-source.is-hari-script_not_found,
+.reader-island-source.is-hari-runtime_missing,
+.reader-island-source.is-hari-error {
+    --source-color: #e05a5a;
+    color: #ef7e7e !important;
+}
+
+.reader-island-source.is-hari-disabled {
+    --source-color: #8b8f98;
+    color: var(--text-muted) !important;
+}
+
+.reader-island-hari-badge {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--source-color);
+    color: #0e1014;
+    font-size: 8.5px;
+    font-weight: 800;
+    line-height: 11px;
+    text-align: center;
+    box-shadow: 0 0 0 1.5px var(--bg-panel);
+}
 
 .reader-island-dot {
     width: 8px;

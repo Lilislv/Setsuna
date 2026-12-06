@@ -29,6 +29,7 @@ export interface EscActionTile {
     label: string;
     hint?: string;
     icon: ReactNode;
+    iconTone?: 'connected' | 'connecting' | 'warning' | 'error' | 'off';
     coachId?: string;
     onSelect: () => void;
 }
@@ -107,7 +108,7 @@ function SortableActionTile({
                     onContextMenu(event.clientX, event.clientY);
                 }}
             >
-                <span className="app-menu-tile-icon">{tile.icon}</span>
+                <span className={`app-menu-tile-icon${tile.iconTone ? ` is-tone-${tile.iconTone}` : ''}`}>{tile.icon}</span>
                 <span className="app-menu-tile-text">
                     <strong>{tile.label}</strong>
                     {tile.hint && <small>{tile.hint}</small>}

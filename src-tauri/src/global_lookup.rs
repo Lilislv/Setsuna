@@ -1164,6 +1164,30 @@ unsafe fn is_any_other_typing_key_down(excluded_vk: i32) -> bool {
         || (excluded_vk != VK_BACK && key_down(VK_BACK))
 }
 
+static DB_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DB_CONNECTION_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Temporarily pauses the background live-hover watcher's SQLite handle so
+/// Windows WAL checkpoints and Google Drive database replacements never hit
+/// `os error 32` (sharing violation) or `busy` WAL frames.
+pub(crate) struct LiveLookupDbPause;
+
+impl Drop for LiveLookupDbPause {
+    fn drop(&mut self) {
+        DB_RELEASE_REQUESTED.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn pause_live_lookup_db() -> LiveLookupDbPause {
+    DB_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
+    let guard = LiveLookupDbPause;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while DB_CONNECTION_HELD.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    guard
+}
+
 /// Start the background live hover-scan watcher:
 /// - MTA COM initialization (`COINIT_MULTITHREADED`)
 /// - Automatic Chromium/Vivaldi `WM_GETOBJECT` wakeup
@@ -1202,13 +1226,35 @@ pub fn start_live_hover_watcher(app: AppHandle) {
             let mut last_live_key = String::new();
             let mut was_mouse_down = false;
             let mut was_esc_down = false;
-            let mut db_conn = crate::open_db(&app).ok();
+            let mut db_conn: Option<crate::database_access::DatabaseConnection> = None;
             let mut last_diag_at = Instant::now()
                 .checked_sub(Duration::from_secs(5))
                 .unwrap_or_else(Instant::now);
+            // Idle backoff: with no keyboard/mouse/touch input for a while, no
+            // popup and no held combo, nothing can change, so poll 6x/s
+            // instead of 25x/s (each wakeup costs the laptop's CPU idle time).
+            let mut lookup_was_visible = false;
+            let mut last_input_tick: u32 = 0;
+            let mut last_input_at = Instant::now();
 
             loop {
-                thread::sleep(Duration::from_millis(40));
+                let mut input_info = winapi::um::winuser::LASTINPUTINFO {
+                    cbSize: std::mem::size_of::<winapi::um::winuser::LASTINPUTINFO>() as u32,
+                    dwTime: 0,
+                };
+                if winapi::um::winuser::GetLastInputInfo(&mut input_info) != 0 && input_info.dwTime != last_input_tick {
+                    last_input_tick = input_info.dwTime;
+                    last_input_at = Instant::now();
+                }
+                let quiet = !was_modifier_held
+                    && !lookup_was_visible
+                    && last_input_at.elapsed() > Duration::from_secs(2);
+                thread::sleep(Duration::from_millis(if quiet { 160 } else { 40 }));
+
+                if DB_RELEASE_REQUESTED.load(Ordering::SeqCst) && db_conn.is_some() {
+                    db_conn = None;
+                    DB_CONNECTION_HELD.store(false, Ordering::SeqCst);
+                }
 
                 if automation.is_none() {
                     automation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
@@ -1220,6 +1266,7 @@ pub fn start_live_hover_watcher(app: AppHandle) {
                     .map(|h| h.0 as HWND)
                     .unwrap_or(ptr::null_mut());
                 let lookup_visible = !lookup_hwnd.is_null() && IsWindowVisible(lookup_hwnd) != 0;
+                lookup_was_visible = lookup_visible;
                 if !lookup_visible {
                     last_live_key.clear();
                     last_anchor_pt = None;
@@ -1248,12 +1295,20 @@ pub fn start_live_hover_watcher(app: AppHandle) {
                 was_esc_down = esc_down;
 
                 if !LIVE_SCAN_ENABLED.load(Ordering::Relaxed) {
+                    if db_conn.is_some() {
+                        db_conn = None;
+                        DB_CONNECTION_HELD.store(false, Ordering::SeqCst);
+                    }
                     was_modifier_held = false;
                     stationary_miss_retries = 0;
                     continue;
                 }
                 let combo = LIVE_SCAN_COMBO.load(Ordering::Relaxed);
                 if combo == 0 {
+                    if db_conn.is_some() {
+                        db_conn = None;
+                        DB_CONNECTION_HELD.store(false, Ordering::SeqCst);
+                    }
                     was_modifier_held = false;
                     stationary_miss_retries = 0;
                     continue;
@@ -1261,6 +1316,12 @@ pub fn start_live_hover_watcher(app: AppHandle) {
 
                 let held = is_live_combo_held(combo);
                 if !held {
+                    // Release the SQLite handle whenever the user is not actively
+                    // scanning so WAL checkpoints and Drive DB sync never contend.
+                    if db_conn.is_some() {
+                        db_conn = None;
+                        DB_CONNECTION_HELD.store(false, Ordering::SeqCst);
+                    }
                     was_modifier_held = false;
                     typing_suppressed = false;
                     stationary_miss_retries = 0;
@@ -1401,8 +1462,16 @@ pub fn start_live_hover_watcher(app: AppHandle) {
                     continue;
                 }
 
+                if DB_RELEASE_REQUESTED.load(Ordering::SeqCst) {
+                    if db_conn.is_some() {
+                        db_conn = None;
+                        DB_CONNECTION_HELD.store(false, Ordering::SeqCst);
+                    }
+                    continue;
+                }
                 if db_conn.is_none() {
                     db_conn = crate::open_db(&app).ok();
+                    DB_CONNECTION_HELD.store(db_conn.is_some(), Ordering::SeqCst);
                 }
                 let Some(ref db) = db_conn else {
                     continue;

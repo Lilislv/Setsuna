@@ -10,6 +10,7 @@ import {
     type TouchEvent as ReactTouchEvent,
     type WheelEvent as ReactWheelEvent,
 } from "react";
+import { useTouchMode } from "../../utils/touchMode";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -688,6 +689,8 @@ export default function MangaReader({
     }, [isMobile, settings.lookupHotkey]);
 
     const lookupActive = Boolean(lookupOpen) || lookupKeyHeld;
+    // Desktop touch mode: the centre tap toggles the bars as on the phone.
+    const touchInput = useTouchMode() && !isMobile;
 
     const evaluateHoverZones = useCallback((clientX: number, clientY: number, suppressChrome: boolean) => {
         const stage = stageRef.current;
@@ -792,13 +795,13 @@ export default function MangaReader({
         !zenMode
         && !lookupActive
         && !escMenuOpen
-        && ((isMobile && chromeVisible) || topHover || drawerOpen || controlsOpen || cropToolActive);
+        && (((isMobile || touchInput) && chromeVisible) || topHover || drawerOpen || controlsOpen || cropToolActive);
     const bottomChromeVisible =
         !zenMode
         && !lookupActive
         && !escMenuOpen
         && !bubbleSelectMode
-        && ((isMobile && chromeVisible) || bottomHover || pageJumpEditing || positionFrozen);
+        && (((isMobile || touchInput) && chromeVisible) || bottomHover || pageJumpEditing || positionFrozen);
 
     // Smart reading timer with lookup-aware idle auto-pause
     useEffect(() => {
@@ -1685,7 +1688,7 @@ export default function MangaReader({
             return;
         }
         if (prefs.spreadMode === "webtoon") {
-            if (isMobile) setChromeVisible((v) => !v);
+            if (isMobile || touchInput) setChromeVisible((v) => !v);
             return;
         }
         const rect = event.currentTarget.getBoundingClientRect();
@@ -1696,10 +1699,10 @@ export default function MangaReader({
         } else if (relX > 0.72) {
             if (prefs.rtl) goPrev();
             else goNext();
-        } else if (isMobile) {
+        } else if (isMobile || touchInput) {
             setChromeVisible((v) => !v);
         }
-    }, [lookupOpen, onCloseLookup, controlsOpen, drawerOpen, pageJumpEditing, prefs.spreadMode, prefs.rtl, isMobile, goNext, goPrev]);
+    }, [lookupOpen, onCloseLookup, controlsOpen, drawerOpen, pageJumpEditing, prefs.spreadMode, prefs.rtl, isMobile, touchInput, goNext, goPrev]);
 
     const scrubToClientX = useCallback((el: HTMLDivElement, clientX: number) => {
         const rect = el.getBoundingClientRect();

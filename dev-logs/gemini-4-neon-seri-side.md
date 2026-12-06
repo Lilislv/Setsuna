@@ -5,6 +5,39 @@
 
 ---
 
+## 2026-12-02 — Bugfix Batch: GDrive Restore Modal, GDrive Dictionary Sync, Web Yatsu Removal, Share Progress Flicker, Wizard Font Layering
+- **Google Drive backup restore overlay modal (`src/components/Settings/SettingsCloud.tsx`, `src/components/Settings/SettingsCloud.css`):**
+  - Moved the backup restore picker (settings toggle + searchable tab selector + restore CTA) out of the inline archive card into a fixed `createPortal(..., document.body)` modal (`z-index: 16000`) above Settings with capture-phase `Escape` handling, backdrop click dismiss, loading label on «Открыть», and live selection summary.
+- **Google Drive dictionary database sync fixes (`src-tauri/src/global_lookup.rs`, `src-tauri/src/database_access.rs`, `src-tauri/src/main.rs`, `src-tauri/src/lib.rs`, `src/components/Settings/SettingsCloud.tsx`, `src/components/AppLayout.tsx`):**
+  - Fixed Windows file lock (`os error 32`) & busy WAL checkpoint failures caused by `global_lookup.rs` holding `dictionary.db` open permanently: it now releases the handle whenever the live-scan modifier isn't held and exposes `pause_live_lookup_db()` for exclusive DB operations; wired `database_access` (`replacing_blocking`) and `drive_download` into desktop `main.rs` (`open_db` now returns `DatabaseConnection`).
+  - Fixed resumable upload `X-Upload-Content-Length` mismatch after WAL checkpoint on both PC and Android by adding `prepare_dictionary_for_upload` (registered in both `main.rs` and `lib.rs`) to run `PRAGMA wal_checkpoint(TRUNCATE)` and return the exact post-checkpoint byte size before starting the Drive session.
+  - Upgraded desktop `download_db_from_drive` to use `drive_download::download` (timeouts, 3-attempt Range/If-Range resume, ETag validation, 200ms progress throttling), SQLite `PRAGMA quick_check` + canonical schema validation, and safe WAL/SHM cleanup; upgraded desktop/mobile `upload_db_to_drive` with timeouts, chunk retry + offset query on mobile, and omitted Bearer auth on resumable session PUTs so >1h uploads don't fail with 401.
+  - Fixed desktop `SettingsCloud.tsx` quota check to account for `replacedBytes`, refresh cloud metadata before upload/download, ignore 0-byte cloud leftovers for download, and style errors distinctly.
+- **Removed all web Yatsu launch code, config & scripts:**
+  - Deleted `src/components/YatsuWorkspace.*`, `src/components/DisabledReaderWorkspace.tsx`, `src/yatsu-lookup.*`, `yatsu-lookup.html`, `src-tauri/src/yatsu.rs`, `src-tauri/src/yatsu-reader.js`, `docs/yatsu-desktop-preview.md`, `tests/*yatsu*`, and Yatsu scratch scripts in `output/`.
+  - Cleaned `src/utils/featureFlags.ts`, `src/App.tsx`, `src/components/HomeScreen.tsx`, `src/components/ReaderChrome.tsx`, `vite.config.ts`, `src-tauri/Cargo.toml`, `src-tauri/src/main.rs`, `src-tauri/capabilities/{default,desktop}.json`, `scripts/build-local.ps1`, `.github/workflows/release.yml`, `docs/release-updates.md`, and `PROJECT_CONTEXT.md`.
+- **Fixed dictionary share/download progress pill flickering (`src-tauri/src/dictionary_import.rs`, `src-tauri/src/dictionary_share.rs`, `src/App.tsx`, `src/components/AppModals.tsx`):**
+  - Replaced per-part standalone `import_dictionaries` calls in `dictionary_share.rs` (which emitted `1/1` `"Import complete"` after every item, triggering the 1.5s dismiss timer and rebuilding indexes N times) with continuous batch helpers `import_shared_pack_part` + `finish_shared_pack_import` (single final index rebuild + single final `"Done"` event; `"Failed"` event dismisses pill cleanly on errors).
+  - Guarded `App.tsx`'s `import_progress` auto-hide timer so it only fires when `dict_index >= dict_count` (or immediately on `"Failed"`).
+- **Fixed Setup Wizard font picker z-index layering (`src/components/FontPicker.css`):**
+  - Raised `.font-picker-overlay` from `z-index: 10500` to `z-index: 16000` so it always opens above `.sw-overlay` (`z-index: 15000`).
+
+---
+
+## 2026-11-30 — Built-in Hari (針) VN Hooker + Per-Tab Last-Used Hook Source
+- Added desktop built-in VN text hooker **Hari (`針`)** powered by headless Agent / Frida (`ELECTRON_RUN_AS_NODE=1`, zero external window, zero WebSocket setup):
+  - Created `src-tauri/src/hari-worker.cjs` (embedded headless Frida worker loading `frida_binding.node`, patching `libLoader.js` in memory to preserve Setsuna `__setsunaRichText` furigana even on upstream scripts, and implementing Agent's full `libLoader` IPC + persistent `localStorage` + `sessionStorage`).
+  - Created `src-tauri/src/hari.rs` with Windows Kill-On-Close Job Object, background 2s process watcher (auto-attaches when game `.exe` opens, cleanly flips to `exe_not_open` when game exits), 1-click engine download (`0xDC00/agent`), script sync (`0xDC00/scripts` + `Lilislv/sdfdsfs` overrides preserving local scripts via `custom-sources.json`), folder picker for existing Agent / Agent Custom installations, and `custom-favorites.json` / `custom-emulators.json` compatibility.
+  - Registered `HariState`, `hari::start_watcher`, `hari::shutdown`, and commands (`hari_get_status`, `hari_sync_target`, `hari_detach`, `hari_list_scripts`, `hari_toggle_favorite`, `hari_set_script_emulator`, `hari_set_agent_dir`, `hari_install_engine`, `hari_update_scripts`, `hari_clear_logs`) in `src-tauri/src/main.rs`.
+- Created isolated frontend module `src/features/hari/`:
+  - `hariTypes.ts` (`HariBinding`, `TabHookSource`, `resolveTopBarSource`, status/hint formatters), `HariIcon.tsx` (hand-crafted 10-stroke SVG `針`), `useHari.ts`, `HariModal.tsx` + `HariModal.css` (contextual per-tab `.exe` + `.js` picker with native drag-and-drop window crosshair `hari_pick_window_drag`, fixed base64 exe icons, auto-syncing scripts from `0xDC00/scripts` + `Lilislv/sdfdsfs` on first open, favorites ★, Switch emulator prefs, console logs, and simplified no-V8/QuickJS-clutter UX).
+- Fixed desktop top bar source bug & wired contextual Hari (`src/utils/constants.ts`, `src/App.tsx`, `src/components/ReaderChrome.tsx`, `src/components/AppMenu.tsx`, `src/components/AppMenu.css`, `src/components/EscActionGrid.tsx`, `src/components/SettingsModal.tsx`):
+  - Added `Tab.hari` and `Tab.lastHookSource`; removed desktop "main/primary" WS badge & radio button so the top bar now strictly displays whichever source (Hari `針`, WebSocket, or Clipboard) that tab used last.
+  - When a tab hooks via Hari, the top bar displays SVG `針` with distinct visual states: connected (`Подключена`), exe not open (`Не открыт exe`), script not found (`Нет скрипта`), disabled (`Выключена`), plus connecting/engine-missing.
+  - Added capsule `針 Hari` tile in the Esc menu (`EscActionGrid` with dynamic state icon ring & subtitle) and tab context menu, plus RU/EN onboarding tips (`menu.hari` in `surfaceTips.ts` / `tipDetails.ts`) and unit tests in `tests/hari.test.mjs`.
+
+---
+
 ## 2026-11-26 (late night) — EPUB Sentence Splitting & Selection Dock Polish (PC + Mobile)
 - Fixed ruby/furigana sentence fragmentation and Japanese/English sentence boundaries in `src/features/epub/epubSentences.ts`:
   - Rewrote `wrapParagraphHtmlSentences` to classify balanced inline tags (`<ruby>…</ruby>`, `<em>`, emphasis `<span>`, etc.) and keep them **inside** a single contiguous `<span class="epub-sentence" data-sentence-key="P:S" data-sentence-parity="0|1">` instead of wrapping inside `<ruby>` and breaking highlights at every furigana word.

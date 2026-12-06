@@ -634,13 +634,20 @@ export const addNote = async (settings: any, noteData: any) => {
     // Older settings may contain a model/deck but no field mapping because the
     // profile used to require Lapis. Resolve missing fields at card-add time so
     // a normal Basic or custom note type works immediately as well.
+    let modelFields: string[] = [];
     if (settings.ankiModel) {
-        const modelFields = await getModelFields(settings.ankiModel).catch(() => []);
+        modelFields = await getModelFields(settings.ankiModel).catch(() => []);
         if (modelFields.length > 0) {
             const recommended = recommendAnkiFieldSettings(modelFields);
             const missing: Record<string, string> = {};
+            // A mapping left over from another note type names fields this one
+            // does not have: AnkiDroid dropped them silently and the card came
+            // out with a blank front (word, reading and meaning all empty).
+            const inUse = new Set(Object.keys(recommended).map((key) => settings[key]).filter((field) => modelFields.includes(field)));
             Object.entries(recommended).forEach(([key, value]) => {
                 if (!settings[key] || settings[key] === "none") missing[key] = value;
+                // Stale name: take this model's field unless another setting already writes there.
+                else if (!modelFields.includes(settings[key])) missing[key] = inUse.has(value) ? "none" : value;
             });
             if (Object.keys(missing).length > 0) settings = { ...settings, ...missing };
         }
@@ -681,6 +688,10 @@ export const addNote = async (settings: any, noteData: any) => {
     if (settings.ankiFieldFreq && settings.ankiFieldFreq !== 'none') {
         fields[settings.ankiFieldFreq] = noteData.frequency || '';
     }
+    // Setsuna's note type reads the plain kana (pitch graph) from here.
+    if (modelFields.includes('ExpressionReading') && !fields.ExpressionReading && rawReading) {
+        fields.ExpressionReading = rawReading;
+    }
 
     const note: any = {
         deckName: settings.ankiDeck,
@@ -695,9 +706,18 @@ export const addNote = async (settings: any, noteData: any) => {
     if (!noteData.audioPath && settings.ankiFieldAudio && settings.ankiFieldAudio !== 'none') {
         try {
             const audio = await resolveDictionaryAudio(settings, rawWord, rawReading);
+            // Online audio is downloaded (and checked) by Setsuna itself. Given a
+            // URL, AnkiConnect wrote its own download error into the card when the
+            // site was unreachable, and AnkiDroid got no audio at all.
+            const onlineClip = audio.kind === 'online' && !audio.clip
+                ? await invoke<LocalAudioClip | null>('lookup_online_audio', { term: rawWord, reading: rawReading }).catch(() => null)
+                : null;
             if (audio.kind !== 'none' && audio.clip) localAudio = audio.clip;
-            else if (audio.kind === 'online') noteData = { ...noteData, audioUrl: audio.url };
-            else {
+            else if (onlineClip) localAudio = onlineClip;
+            else if (audio.kind === 'online') {
+                noteData = { ...noteData, audioUrl: undefined };
+                audioWarning = settings.appLanguage === 'en' ? 'Card added without audio: JapanesePod101 has no recording for this word or could not be reached.' : 'Карточка добавлена без озвучки: у JapanesePod101 нет записи этого слова или сайт недоступен.';
+            } else {
                 noteData = { ...noteData, audioUrl: undefined };
                 audioWarning = settings.appLanguage === 'en' ? 'Card added without audio: no recording found in the selected sources.' : 'Карточка добавлена без озвучки: в выбранных источниках запись не найдена.';
             }
@@ -782,7 +802,8 @@ export const addNote = async (settings: any, noteData: any) => {
                 screenshotBase64: noteData.screenshot || "",
                 audioField: localAudio ? settings.ankiFieldAudio : '',
                 audioBase64: localAudio?.data || '',
-                audioFilename: localAudio?.filename || '',
+                // The bridge accepts only setsuna_audio_<hex> names.
+                audioFilename: (localAudio?.filename || '').replace(/^setsuna_online_/, 'setsuna_audio_'),
                 clipField: noteData.clipBase64 && clipTargetField ? clipTargetField : '',
                 clipBase64: noteData.clipBase64 || '',
                 clipFilename: noteData.clipFilename || '',

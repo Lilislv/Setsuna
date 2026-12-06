@@ -6,7 +6,8 @@ import { settingsTips } from '../features/onboarding/surfaceTips';
 import FontPicker from './FontPicker';
 import { open } from "@tauri-apps/plugin-dialog";
 import type { ReactNode } from "react";
-import { appVersionLabel } from "../utils/appVersion";
+import { appVersionDetail, appVersionLabel } from "../utils/appVersion";
+import { UpdateChannelSettings } from "./UpdateChannelSettings";
 import { invoke } from "@tauri-apps/api/core";
 import SetupWizard from "./SetupWizard"; 
 
@@ -30,10 +31,12 @@ export interface WsConfig { id: string; name: string; url: string; active: boole
 
 export interface AppSettings {
   useClipboard: boolean; websockets: WsConfig[]; websocketAutoConnect?: boolean; primaryWebSocketId?: string;
-  panelPosition: 'bottom' | 'top-right'; speedMetric: 'chars' | 'words' | 'sentences'; speedTimeframe: 'minute' | 'hour'; autoPauseOnIdle?: boolean; autoPauseIdleMinutes?: number;
+  panelPosition: 'bottom' | 'top-right'; speedMetric: 'chars' | 'words' | 'sentences'; speedTimeframe: 'minute' | 'hour'; autoPauseOnIdle?: boolean; autoPauseIdleMinutes?: number; autoPauseOnHariExit?: boolean;
   allowManualPaste: boolean; allowManualPasteDuringPause: boolean;
   
   lookupHotkey: string;
+  /** Desktop touch mode: 'auto' follows the last finger/mouse input. */
+  touchMode?: 'auto' | 'on' | 'off';
   lookupScale: number; lookupFontSize: number; lookupFontFamily?: string; lookupTagFontSize: number; lookupWidth: number; lookupShowTags: boolean; lookupShowAudio: boolean;
   globalLookupEnabled?: boolean; globalLookupRestoreClipboard?: boolean; globalLookupUseSelection?: boolean; globalLookupAutoClose?: boolean; globalLiveScanEnabled?: boolean; globalLiveScanModifier?: string; globalLookupShortcut?: string;
   hookProcesses: { name: string; active: boolean; icon?: string; path?: string; pid?: number }[];
@@ -56,7 +59,7 @@ export interface AppSettings {
   ankiAllowDuplicatesOther: boolean; ankiAllowDuplicatesSame: boolean; 
   fontSize: number; fontFamily: string; normalizeFontSize?: boolean; customFontFamily?: string; customFontData?: string; customFontPath?: string; customFontName?: string; furiganaMode: 'none' | 'auto'; appLanguage: 'ru' | 'en'; autoScrollOffset: number; theme: 'dark' | 'light' | 'amoled'; textOrientation: 'horizontal' | 'vertical';
   jlModeFontSize?: number; jlModeFontFamily?: string; jlModeOpacity?: number; jlModeTextColor?: string; jlModeBackgroundColor?: string; jlModeBorderColor?: string; jlModeAlwaysOnTop?: boolean; jlModeShowControls?: boolean; jlModePadding?: number; jlModeLookupOnClick?: boolean;
-  jlModeLookupTrigger?: 'hover' | 'click' | 'both'; jlModeHoverDelay?: number; jlModeBacklogCapacity?: number; jlModeHideLookupOnNewText?: boolean; jlModeAutoLookupFirstWord?: boolean;
+  jlModeLookupTrigger?: 'hover' | 'click' | 'both'; jlModeHoverDelay?: number; jlModeBacklogCapacity?: number; jlModeHideLookupOnNewText?: boolean; jlModeAutoLookupFirstWord?: boolean; jlModeAutoCollapse?: boolean; jlModeAutoCollapseDelay?: number; jlModeBubbleDetached?: boolean;
   jlModeLookupMode?: 'scan' | 'click'; jlModeScanDelay?: number;
   aiEnabled?: boolean; aiLineButtons?: boolean; aiLanguage?: 'ru' | 'uk'; aiModel?: string;
   aiExplainLanguage?: 'ru' | 'uk' | 'ja' | 'en'; aiSourceLanguage?: 'auto' | 'ja' | 'en'; aiDetail?: 'detailed' | 'brief'; aiCustomPrompt?: string;
@@ -76,6 +79,7 @@ export interface AppSettings {
   discordTextActivityType: 'playing' | 'watching' | 'listening' | 'competing'; discordTextStatus: 'playing' | 'reading' | 'watching' | 'mining' | 'custom'; discordCustomTextStatus: string;
   discordLargeImage: string; discordSmallImage: string; discordButtonLabel: string; discordButtonUrl: string; discordSecondButtonLabel: string; discordSecondButtonUrl: string;
   updateAutoCheck: boolean;
+  updateChannel?: 'stable' | 'unstable';
   topbarShowClipboard?: boolean; topbarShowWebSockets?: boolean; topbarShowSync?: boolean; topbarShowCapture?: boolean; topbarShowJl?: boolean; topbarShowSearch?: boolean; topbarShowImport?: boolean; topbarShowExport?: boolean;
   replacements: TextReplacement[]; removeWhitespace: boolean; requireJapanese: boolean; ignoreDuplicates: boolean; enableTextCleaner: boolean;
 }
@@ -1060,6 +1064,23 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                               <select className="modern-select" value={settings.appLanguage || 'ru'} onChange={(e) => updateSetting('appLanguage', e.target.value as any)}><option value="ru">{t('wizard.language.ru')}</option><option value="en">{t('wizard.language.en')}</option></select>
                           </div>
                       </div>
+                      {!isMobilePlatform() && (
+                          <div style={{ display: 'flex', gap: '15px', alignItems: 'center', marginBottom: '15px' }}>
+                              <div style={{ flex: 1 }}>
+                                  <div style={{ color: 'var(--text-muted)', fontSize: '12px', marginBottom: '6px' }}>{isEnglish ? 'Touch mode' : 'Сенсорный режим'}</div>
+                                  <select className="modern-select" value={settings.touchMode || 'auto'} onChange={(e) => updateSetting('touchMode', e.target.value as any)}>
+                                      <option value="auto">{isEnglish ? 'Auto: on when you touch the screen' : 'Авто: включается от касания экрана'}</option>
+                                      <option value="on">{isEnglish ? 'Always on' : 'Всегда включён'}</option>
+                                      <option value="off">{isEnglish ? 'Off' : 'Выключен'}</option>
+                                  </select>
+                              </div>
+                              <div style={{ flex: 1, color: 'var(--text-muted)', fontSize: '12px', lineHeight: 1.45 }}>
+                                  {isEnglish
+                                      ? 'For touchscreens and convertibles: tap a word to look it up, the card opens from the bottom, swipe to turn pages.'
+                                      : 'Для сенсорных экранов и трансформеров: тап по слову открывает перевод, карточка выезжает снизу, страницы листаются свайпом.'}
+                              </div>
+                          </div>
+                      )}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 15, fontSize: 12, color: 'var(--text-muted)' }}>
                           <span>{isEnglish ? 'Tips for buttons and modes are shown once, the first time you open them.' : 'Подсказки по кнопкам и режимам показываются один раз, при первом знакомстве.'}</span>
                           <button type="button" style={{ flexShrink: 0, padding: '6px 12px', fontSize: 12, borderRadius: 6, cursor: 'pointer', background: 'var(--bg-side)', color: 'var(--text-main)', border: '1px solid var(--border-main)' }} onClick={() => resetOnboarding()}>{isEnglish ? 'Show tips again' : 'Показать подсказки заново'}</button>
@@ -1161,6 +1182,10 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                               />
                           </label>
                       </div>
+                      <label className="checkbox-label" style={{ marginTop: 12, marginBottom: 0 }}>
+                          <input type="checkbox" checked={settings.autoPauseOnHariExit ?? true} onChange={(e) => updateSetting('autoPauseOnHariExit', e.target.checked)} />
+                          {settings.appLanguage === 'en' ? 'Pause the timer when Hari loses the game (the game was closed)' : 'Ставить таймер на паузу, когда Hari теряет игру (игру закрыли)'}
+                      </label>
                   </div>
 
                   <div id="text-src" className={`modern-card ${highlightedSection === 'text-src' ? 'card-highlighted' : ''}`} style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-main)' }}>
@@ -1250,20 +1275,17 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                                   {settings.websockets.map((ws, idx) => (
                                       <div key={ws.id} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                                          <input type="checkbox" checked={ws.active} onChange={(e) => { const arr = [...settings.websockets]; arr[idx].active = e.target.checked; updateSetting('websockets', arr); }} style={{ accentColor: 'var(--accent-blue)', cursor: 'pointer' }} title={settings.appLanguage === 'en' ? 'Enable connection and toolbar button' : 'Включить подключение и кнопку на панели'} />
-                                          <input
-                                              type="radio"
-                                              name="primary-websocket"
-                                              checked={(settings.primaryWebSocketId || settings.websockets.find((item) => item.active)?.id) === ws.id}
-                                              onChange={() => updateSetting('primaryWebSocketId', ws.id)}
-                                              title={settings.appLanguage === 'en' ? 'Primary WebSocket' : 'Основной WebSocket'}
-                                              style={{ accentColor: 'var(--accent-blue)', cursor: 'pointer' }}
-                                          />
+                                          <input type="checkbox" checked={ws.active} onChange={(e) => { const arr = [...settings.websockets]; arr[idx].active = e.target.checked; updateSetting('websockets', arr); }} style={{ accentColor: 'var(--accent-blue)', cursor: 'pointer' }} title={settings.appLanguage === 'en' ? 'Enable connection and menu button' : 'Включить подключение и кнопку в меню'} />
                                           <input type="text" className="modern-input" placeholder={t('settings.namePlaceholder')} value={ws.name} onChange={(e) => { const arr = [...settings.websockets]; arr[idx].name = e.target.value; updateSetting('websockets', arr); }} style={{ padding: '4px 8px', width: '100px' }} />
                                           <input type="text" className="modern-input" placeholder="ws:// or ip:port" value={ws.url} onBlur={(e) => { const arr = [...settings.websockets]; arr[idx].url = normalizeWebSocketUrl(e.target.value); updateSetting('websockets', arr); }} onChange={(e) => { const arr = [...settings.websockets]; arr[idx].url = e.target.value; updateSetting('websockets', arr); }} style={{ padding: '4px 8px', flex: 1 }} />
                                           <button onClick={() => { const remaining = settings.websockets.filter((_, i) => i !== idx); onSettingsChange({ ...settings, websockets: remaining, primaryWebSocketId: settings.primaryWebSocketId === ws.id ? remaining.find((item) => item.active)?.id : settings.primaryWebSocketId }); }} style={{ background: 'transparent', color: '#ff4444', border: 'none', cursor: 'pointer' }}>✕</button>
                                       </div>
                                   ))}
+                                  <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                      {settings.appLanguage === 'en'
+                                          ? 'The top bar shows whichever hook source (Hari, WebSocket, or Clipboard) was used last on the active tab.'
+                                          : 'В верхней панели отображается тот источник (Hari, WebSocket или буфер), который использовался на вкладке в последний раз.'}
+                                  </div>
                               </div>
                           )}
                       </div>
@@ -1673,6 +1695,29 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                             <label className="checkbox-label"><input type="checkbox" checked={settings.jlModeHideLookupOnNewText ?? true} onChange={(e) => updateSetting('jlModeHideLookupOnNewText', e.target.checked)} /> {settings.appLanguage === 'en' ? 'Hide lookup on new text' : 'Закрывать лукап при новой строке'}</label>
                             <label className="checkbox-label"><input type="checkbox" checked={settings.jlModeAutoLookupFirstWord ?? false} onChange={(e) => updateSetting('jlModeAutoLookupFirstWord', e.target.checked)} /> {settings.appLanguage === 'en' ? 'Lookup the first word automatically' : 'Автоматически лукапить первое слово'}</label>
                         </div>
+                        <div id="jl-bubble" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 14, paddingTop: 12, borderTop: '1px solid var(--border-color)' }}>
+                            <label style={{ color: 'var(--text-muted)', fontSize: '12px' }} title={settings.appLanguage === 'en' ? 'Flow folds into a small bubble when you are not looking words up, so the game gets its clicks and taps back; tap or click the bubble to bring it back.' : 'Flow сворачивается в маленький пузырь, пока ты ничего не лукапишь, чтобы игра снова получала клики и касания; тап или клик по пузырю возвращает окно.'}>
+                                {settings.appLanguage === 'en' ? 'Fold into a bubble' : 'Сворачивать в пузырь'}
+                                <select className="modern-select" style={{ marginTop: 6 }} value={settings.jlModeAutoCollapse === true ? 'on' : settings.jlModeAutoCollapse === false ? 'off' : 'auto'} onChange={(e) => updateSetting('jlModeAutoCollapse', e.target.value === 'on' ? true : e.target.value === 'off' ? false : undefined)}>
+                                    <option value="auto">{settings.appLanguage === 'en' ? 'In touch mode' : 'В сенсорном режиме'}</option>
+                                    <option value="on">{settings.appLanguage === 'en' ? 'Always' : 'Всегда'}</option>
+                                    <option value="off">{settings.appLanguage === 'en' ? 'Never (off)' : 'Никогда (выключено)'}</option>
+                                </select>
+                            </label>
+                            <label style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
+                                {settings.appLanguage === 'en' ? 'Fold after, with no lookups' : 'Через сколько без лукапов'}
+                                <select className="modern-select" style={{ marginTop: 6 }} disabled={settings.jlModeAutoCollapse === false} value={settings.jlModeAutoCollapseDelay ?? 6} onChange={(e) => updateSetting('jlModeAutoCollapseDelay', Number(e.target.value))}>
+                                    {[3, 6, 10, 20, 30, 60].map((sec) => <option key={sec} value={sec}>{settings.appLanguage === 'en' ? `${sec} s` : `${sec} с`}</option>)}
+                                </select>
+                            </label>
+                            <label style={{ color: 'var(--text-muted)', fontSize: '12px' }} title={settings.appLanguage === 'en' ? 'Where Flow window is: the bubble appears in its corner and Flow opens around it. Own place: the bubble remembers where you dragged it and Flow opens where it was.' : 'На месте окна: пузырь появляется в углу окна, и окно открывается вокруг него. Своё место: пузырь запоминает, куда его перетащили, а окно открывается там, где было.'}>
+                                {settings.appLanguage === 'en' ? 'Bubble position' : 'Где пузырь'}
+                                <select className="modern-select" style={{ marginTop: 6 }} disabled={settings.jlModeAutoCollapse === false} value={settings.jlModeBubbleDetached ? 'own' : 'window'} onChange={(e) => updateSetting('jlModeBubbleDetached', e.target.value === 'own')}>
+                                    <option value="window">{settings.appLanguage === 'en' ? 'Where the window is' : 'На месте окна'}</option>
+                                    <option value="own">{settings.appLanguage === 'en' ? 'Its own place' : 'Своё место'}</option>
+                                </select>
+                            </label>
+                        </div>
                     </div>
                 </div>
               )}
@@ -2062,12 +2107,14 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                         <div className="card-label" style={{ color: 'var(--text-main)' }}>{settings.appLanguage === 'en' ? 'Updates' : 'Обновления'}</div>
                         <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 14 }}>
                             <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>{settings.appLanguage === 'en' ? 'Current version' : 'Текущая версия'}</span>
-                            <span style={{ color: 'var(--text-main)', fontWeight: 700 }}>{appVersionLabel()}</span>
+                            <span style={{ color: 'var(--text-main)', fontWeight: 700 }} title={appVersionDetail() ?? undefined}>{appVersionLabel(settings.appLanguage === 'en')}</span>
+                            {appVersionDetail() && <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{appVersionDetail()}</span>}
                         </div>
                         <label className="checkbox-label" style={{ marginBottom: 14 }}>
                             <input type="checkbox" checked={settings.updateAutoCheck ?? true} onChange={(e) => updateSetting('updateAutoCheck', e.target.checked)} />
                             {settings.appLanguage === 'en' ? 'Check for updates on startup' : 'Проверять обновления при запуске'}
                         </label>
+                        <UpdateChannelSettings channel={settings.updateChannel} isEn={settings.appLanguage === 'en'} onChange={(channel) => updateSetting('updateChannel', channel)} />
                         <button className="btn-primary" disabled={updateChecking} onClick={() => onCheckForUpdates?.(true)} style={{ padding: '8px 14px', opacity: updateChecking ? 0.7 : 1 }}>
                             {updateChecking
                                 ? (settings.appLanguage === 'en' ? 'Checking...' : 'Проверяю...')

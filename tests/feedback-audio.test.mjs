@@ -116,15 +116,24 @@ test('local card stores bytes in Anki and uses the returned filename, without on
     assert.equal(calls[2].params.note.fields.Audio, '[sound:actual_name.mp3]');
     assert.equal(calls[2].params.note.audio, undefined);
 });
-test('local-only miss creates a card with a warning; local-first falls back online', async () => {
+test('local-only miss creates a card with a warning; local-first falls back to an online download by Setsuna', async () => {
     let calls = native(null);
     const result = await addNote(settings, note);
     assert.equal(result.result, 123); assert.ok(result.warning);
     assert.equal(calls.at(-1).params.note.audio, undefined);
     calls = native(null);
+    const fallback = globalThis.testInvoke;
+    globalThis.testInvoke = async (command, args) => {
+        if (command !== 'lookup_online_audio') return fallback(command, args);
+        calls.push({ command, ...args });
+        return { ...clip, filename: 'setsuna_online_0123abcd.mp3', source: 'JapanesePod101' };
+    };
     assert.equal((await addNote({ ...settings, dictionaryAudioSource: 'local-first' }, note)).result, 123);
-    const url = new URL(calls.at(-1).params.note.audio[0].url);
-    assert.equal(url.searchParams.get('kanji'), '食べる'); assert.equal(url.searchParams.get('kana'), 'たべる');
+    const online = calls.find((call) => call.command === 'lookup_online_audio');
+    assert.equal(online.term, '食べる'); assert.equal(online.reading, 'たべる');
+    // Never a URL for AnkiConnect to fetch: it wrote its download error into the card.
+    assert.equal(calls.at(-1).params.note.audio, undefined);
+    assert.equal(calls.at(-1).params.note.fields.Audio, '[sound:actual_name.mp3]');
 });
 
 test('online-first uses verified online bytes in Anki without opening the local database', async () => {

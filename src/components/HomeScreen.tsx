@@ -1,7 +1,7 @@
-import { appVersionLabel } from "../utils/appVersion";
+import { appVersionDetail, appVersionLabel } from "../utils/appVersion";
 import { useEffect, useState, type ReactNode } from "react";
 import { IconBookTab, IconPlayerTab, IconSettings, IconTextTab, IconWifi } from "./Icons";
-import { ANIME_PLAYER_AVAILABLE, EPUB_READER_AVAILABLE, YATSU_READER_AVAILABLE } from "../utils/featureFlags";
+import { ANIME_PLAYER_AVAILABLE, EPUB_READER_AVAILABLE } from "../utils/featureFlags";
 import ModeIntro from "../features/onboarding/ModeIntro";
 import type { OnboardingMode } from "../features/onboarding/onboardingStore";
 import "./HomeScreen.css";
@@ -48,18 +48,14 @@ export default function HomeScreen({ language, onTextHooker, onEpub, onPlayer, o
         {
             id: "epub",
             title: isEn ? "Reader" : "Читалка",
-            category: YATSU_READER_AVAILABLE
-                ? (isEn ? "Yatsu Reader · Setsuna dictionaries" : "Yatsu Reader · словари Setsuna")
-                : (isEn ? "Books, manga & light novels" : "Книги, манга и ранобэ"),
-            status: YATSU_READER_AVAILABLE
-                ? (isEn ? "Preview" : "Первая версия")
-                : EPUB_READER_AVAILABLE
-                    ? (isEn ? "Beta" : "Бета")
-                    : (isEn ? "Coming soon" : "Скоро"),
+            category: isEn ? "Books, manga & light novels" : "Книги, манга и ранобэ",
+            status: EPUB_READER_AVAILABLE
+                ? (isEn ? "Beta" : "Бета")
+                : (isEn ? "Coming soon" : "Скоро"),
             action: onEpub,
             icon: <IconBookTab />,
             disabled: !EPUB_READER_AVAILABLE,
-            isBeta: !YATSU_READER_AVAILABLE && EPUB_READER_AVAILABLE,
+            isBeta: EPUB_READER_AVAILABLE,
         },
         {
             id: "player",
@@ -139,7 +135,7 @@ export default function HomeScreen({ language, onTextHooker, onEpub, onPlayer, o
 
                 <footer className="home-menu-footer">
                     <span>{isEn ? "One library. Three ways to read." : "Одна библиотека. Три режима чтения."}</span>
-                    <span className="home-menu-version">Setsuna {appVersionLabel()}{import.meta.env.VITE_PRIVATE_READER === '1' ? (isEn ? ' · Local' : ' · Локальная') : ''}</span>
+                    <span className="home-menu-version" title={appVersionDetail() ?? undefined}>Setsuna {appVersionLabel(isEn)}</span>
                 </footer>
             </div>
         </section>

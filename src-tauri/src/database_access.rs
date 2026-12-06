@@ -1,6 +1,7 @@
 use rusqlite::Connection;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 fn gate() -> Arc<RwLock<()>> {
@@ -12,6 +13,19 @@ pub fn reading() -> Result<OwnedRwLockReadGuard<()>, String> {
 }
 pub fn replacing() -> Result<OwnedRwLockWriteGuard<()>, String> {
     gate().try_write_owned().map_err(|_| "Dictionary is in use. Wait for import or lookup to finish and retry.".into())
+}
+pub fn replacing_blocking(timeout: Duration) -> Result<OwnedRwLockWriteGuard<()>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match replacing() {
+            Ok(guard) => return Ok(guard),
+            Err(err) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 pub struct DatabaseConnection {
     connection: Connection,

@@ -6,6 +6,8 @@ import {
     useState,
     type MouseEvent as ReactMouseEvent,
 } from "react";
+import { useTouchMode } from "../../utils/touchMode";
+import { findHoverTextPoint } from "../../utils/hoverScan";
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist/types/src/display/api";
@@ -583,8 +585,12 @@ export default function PdfReader({
     }, [isMobile, settings.lookupHotkey]);
 
     const lookupActive = Boolean(lookupOpen) || lookupKeyHeld;
-    const topChromeVisible = !zenMode && !lookupActive && !escMenuOpen && ((isMobile && !immersive) || topHover || tocOpen || appearanceOpen || searchOpen);
-    const bottomChromeVisible = !zenMode && !lookupActive && !escMenuOpen && ((isMobile && !immersive) || bottomHover);
+    // Desktop touch mode: a tap on an empty spot shows the bars.
+    const touchInput = useTouchMode() && !isMobile;
+    const [touchChrome, setTouchChrome] = useState(false);
+    useEffect(() => { if (!touchInput) setTouchChrome(false); }, [touchInput]);
+    const topChromeVisible = !zenMode && !lookupActive && !escMenuOpen && ((isMobile && !immersive) || (touchInput && touchChrome) || topHover || tocOpen || appearanceOpen || searchOpen);
+    const bottomChromeVisible = !zenMode && !lookupActive && !escMenuOpen && ((isMobile && !immersive) || (touchInput && touchChrome) || bottomHover);
 
     useEffect(() => {
         onOverlayStateChange?.(tocOpen || searchOpen || appearanceOpen || Boolean(selectionPill));
@@ -1806,6 +1812,8 @@ export default function PdfReader({
 
                     if (isMobile && !tocOpen && !searchOpen && !appearanceOpen && !lookupOpen) {
                         onToggleImmersive?.();
+                    } else if (touchInput && !tocOpen && !searchOpen && !appearanceOpen && !lookupOpen && !findHoverTextPoint(e.clientX, e.clientY)) {
+                        setTouchChrome((visible) => !visible);
                     }
                 }}
                 onTouchStart={(e) => {
