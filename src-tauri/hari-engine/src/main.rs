@@ -93,12 +93,20 @@ extern "C" {
     );
     fn frida_script_post(script: *mut c_void, json: *const c_char, data: *mut c_void);
 
+    // The Linux devkit prefixes its bundled GLib symbols with `_frida_` (see the
+    // #defines in frida-core.h); the Windows one exports the plain names.
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_error_free")]
     fn g_error_free(error: *mut GError);
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_object_unref")]
     fn g_object_unref(obj: *mut c_void);
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_bytes_new")]
     fn g_bytes_new(data: *const c_void, size: usize) -> *mut c_void;
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_bytes_get_data")]
     fn g_bytes_get_data(bytes: *mut c_void, size: *mut usize) -> *const u8;
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_bytes_unref")]
     fn g_bytes_unref(bytes: *mut c_void);
 
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_signal_connect_data")]
     fn g_signal_connect_data(
         instance: *mut c_void,
         detailed_signal: *const c_char,
@@ -107,11 +115,16 @@ extern "C" {
         destroy_data: GClosureNotify,
         connect_flags: c_uint,
     ) -> c_ulong;
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_signal_handler_disconnect")]
     fn g_signal_handler_disconnect(instance: *mut c_void, handler_id: c_ulong);
 
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_main_loop_new")]
     fn g_main_loop_new(context: *mut c_void, is_running: c_int) -> *mut c_void;
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_main_loop_run")]
     fn g_main_loop_run(main_loop: *mut c_void);
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_main_loop_quit")]
     fn g_main_loop_quit(main_loop: *mut c_void);
+    #[cfg_attr(target_os = "linux", link_name = "_frida_g_main_loop_unref")]
     fn g_main_loop_unref(main_loop: *mut c_void);
 }
 

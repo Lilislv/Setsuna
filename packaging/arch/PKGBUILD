@@ -2,7 +2,7 @@
 # included. Run `makepkg -si` from this directory.
 
 pkgname=setsuna
-pkgver=0.1.0
+pkgver=0.6.5
 pkgrel=1
 pkgdesc="Desktop app for reading Japanese text with lookup, Anki integration and Yomitan dictionary import"
 arch=('x86_64')
@@ -33,9 +33,21 @@ source=()
 
 _repo="$(realpath "$startdir/../..")"
 
+# Follows the app version, so it does not need bumping by hand on release.
+# pkgver may not contain hyphens (0.6.1-unstable.4 -> 0.6.1_unstable.4).
+pkgver() {
+    cd "$_repo"
+    node -p 'require("./package.json").version.replace(/-/g, "_")'
+}
+
 build() {
     cd "$_repo"
+    # Same toolchain as release.yml: Rust 1.100 breaks the screenshots crate.
+    # Only rustup honours this; the plain `rust` package ignores it.
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.0}"
     npm ci
+    # Puts the Hari text-hooking engine into src-tauri/bin.
+    node scripts/build-hari-engine.mjs
     # Must go through the Tauri CLI rather than plain `cargo build`. The CLI
     # enables the tauri crate's custom-protocol feature, and without it Tauri
     # compiles in dev mode (see tauri-macros context.rs: `dev: cfg!(not(feature
@@ -49,11 +61,11 @@ build() {
 package() {
     cd "$_repo"
 
-    install -Dm755 "src-tauri/target/release/Setsuna" "$pkgdir/usr/bin/setsuna"
+    install -Dm755 "src-tauri/target/release/setsuna-reader" "$pkgdir/usr/bin/setsuna"
 
     # Matches the layout the .deb bundler uses, which is what the app's
     # resource resolution expects.
-    install -dm755 "$pkgdir/usr/lib/Setsuna/bin"
+    install -Dm755 "src-tauri/bin/hari-engine" "$pkgdir/usr/lib/Setsuna/bin/hari-engine"
 
     for _size in 32x32 128x128; do
         install -Dm644 "src-tauri/icons/${_size}.png" \
