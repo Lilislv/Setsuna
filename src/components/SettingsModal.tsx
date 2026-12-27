@@ -15,8 +15,11 @@ import SettingsLookup from "./Settings/SettingsLookup";
 import SettingsAnki from "./Settings/SettingsAnki";
 import SettingsFeedback from './Settings/SettingsFeedback';
 import SettingsCloud from "./Settings/SettingsCloud";
+import type { TabSyncController } from "../features/tab-sync/useTabSync";
 import SettingsDiscord from "./Settings/SettingsDiscord";
 import SettingsAI from "./Settings/SettingsAI";
+import type { AiProviderId } from "../utils/aiAssistant";
+import FlowOverlaySettings from '../features/flow-overlay/FlowOverlaySettings';
 import SettingsMangaOcr from "../features/manga/SettingsMangaOcr";
 import { isMobilePlatform } from "../utils/platform";
 import { IconPlayerTab, IconBookTab, IconClose, IconCloud, IconEye, IconImport, IconMessage, IconRefresh, IconSearch, IconSparkle, IconTextTab } from "./Icons";
@@ -47,9 +50,11 @@ export interface AppSettings {
   ankiFieldWord: string; ankiFieldReading: string; ankiFieldMeaning: string; ankiFieldSentence: string; ankiFieldSentenceFurigana?: string; ankiFieldDict: string;
   ankiFieldAudio: string; ankiFieldPitch: string; ankiFieldFreq: string; ankiFieldScreenshot: string;
   ankiShowButtonNormal: boolean; ankiShowButtonScreenshot: boolean;
+  ankiWarnMissingAudio?: boolean;
 
   dictionaries: { name: string; active: boolean; color?: string; allowDeinflect?: boolean }[];
   autoPlayAudio: boolean; syncPin: string; gdriveRefreshToken?: string;
+  tabAutoSync?: boolean; tabAutoSyncDailyBackup?: boolean; tabSyncDeviceName?: string;
   dictionaryAudioSource?: 'online' | 'local' | 'local-first' | 'online-first'; localAudioDatabasePath?: string; localAudioPreferredSource?: string;
   remoteCaptureAgentUrl?: string; remoteCaptureAgentToken?: string; localCaptureAgentToken?: string;
   textSyncServerEnabled?: boolean; textSyncServerPort?: number; textSyncServerToken?: string; textSyncRemoteEnabled?: boolean; textSyncRemoteUrl?: string; textSyncRemoteToken?: string;
@@ -61,7 +66,7 @@ export interface AppSettings {
   jlModeFontSize?: number; jlModeFontFamily?: string; jlModeOpacity?: number; jlModeTextColor?: string; jlModeBackgroundColor?: string; jlModeBorderColor?: string; jlModeAlwaysOnTop?: boolean; jlModeShowControls?: boolean; jlModePadding?: number; jlModeLookupOnClick?: boolean;
   jlModeLookupTrigger?: 'hover' | 'click' | 'both'; jlModeHoverDelay?: number; jlModeBacklogCapacity?: number; jlModeHideLookupOnNewText?: boolean; jlModeAutoLookupFirstWord?: boolean; jlModeAutoCollapse?: boolean; jlModeAutoCollapseDelay?: number; jlModeBubbleDetached?: boolean;
   jlModeLookupMode?: 'scan' | 'click'; jlModeScanDelay?: number;
-  aiEnabled?: boolean; aiLineButtons?: boolean; aiLanguage?: 'ru' | 'uk'; aiModel?: string;
+  aiEnabled?: boolean; aiLineButtons?: boolean; aiLanguage?: 'ru' | 'uk'; aiProvider?: AiProviderId; aiModels?: Partial<Record<AiProviderId, string>>; aiBaseUrl?: string;
   aiExplainLanguage?: 'ru' | 'uk' | 'ja' | 'en'; aiSourceLanguage?: 'auto' | 'ja' | 'en'; aiDetail?: 'detailed' | 'brief'; aiCustomPrompt?: string;
   mobileOverlayEnabled?: boolean; mobileOverlayFontSize?: number; mobileOverlayFontFamily?: 'serif' | 'sans' | 'monospace'; mobileOverlayLineHeight?: number;
   mobileOverlayOpacity?: number; mobileOverlayTextColor?: string; mobileOverlayBackgroundColor?: string; mobileOverlayBorderColor?: string;
@@ -89,6 +94,7 @@ interface SettingsModalProps {
     syncDictionaries: () => Promise<void>; runDictImport: (path: string | string[]) => Promise<boolean>;
     onResetSettings: () => void; onClearLookup: () => void; onCheckForUpdates?: (manual?: boolean) => Promise<void>; updateChecking?: boolean;
     initialSection?: string | null;
+    tabSync?: TabSyncController;
 }
 
 type SettingsTab = 'text' | 'sync' | 'jl' | 'epub' | 'lookup' | 'anki' | 'ai' | 'cloud' | 'player' | 'discord' | 'updates' | 'feedback';
@@ -127,7 +133,7 @@ interface AccountDevice {
   lastSeenAt?: string;
 }
 
-export default function SettingsModal({ isOpen, onClose, settings, onSettingsChange, tabs, setTabs, syncDictionaries, runDictImport, onClearLookup, onCheckForUpdates, updateChecking = false, initialSection = null }: SettingsModalProps) {
+export default function SettingsModal({ isOpen, onClose, settings, onSettingsChange, tabs, setTabs, syncDictionaries, runDictImport, onClearLookup, onCheckForUpdates, updateChecking = false, initialSection = null, tabSync }: SettingsModalProps) {
   const t = getTranslator(settings.appLanguage || 'ru');
   const [activeTab, setActiveTab] = useState<SettingsTab>('text');
   const [activeSubTab, setActiveSubTab] = useState<string>('text-app');
@@ -1695,6 +1701,7 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                             <label className="checkbox-label"><input type="checkbox" checked={settings.jlModeHideLookupOnNewText ?? true} onChange={(e) => updateSetting('jlModeHideLookupOnNewText', e.target.checked)} /> {settings.appLanguage === 'en' ? 'Hide lookup on new text' : 'Закрывать лукап при новой строке'}</label>
                             <label className="checkbox-label"><input type="checkbox" checked={settings.jlModeAutoLookupFirstWord ?? false} onChange={(e) => updateSetting('jlModeAutoLookupFirstWord', e.target.checked)} /> {settings.appLanguage === 'en' ? 'Lookup the first word automatically' : 'Автоматически лукапить первое слово'}</label>
                         </div>
+                        <FlowOverlaySettings english={settings.appLanguage === 'en'} />
                         <div id="jl-bubble" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 14, paddingTop: 12, borderTop: '1px solid var(--border-color)' }}>
                             <label style={{ color: 'var(--text-muted)', fontSize: '12px' }} title={settings.appLanguage === 'en' ? 'Flow folds into a small bubble when you are not looking words up, so the game gets its clicks and taps back; tap or click the bubble to bring it back.' : 'Flow сворачивается в маленький пузырь, пока ты ничего не лукапишь, чтобы игра снова получала клики и касания; тап или клик по пузырю возвращает окно.'}>
                                 {settings.appLanguage === 'en' ? 'Fold into a bubble' : 'Сворачивать в пузырь'}
@@ -2090,6 +2097,7 @@ export default function SettingsModal({ isOpen, onClose, settings, onSettingsCha
                       syncDictionaries={syncDictionaries}
                       highlightedSection={highlightedSection}
                       isOpen={activeTab === 'cloud' && isOpen}
+                      tabSync={tabSync}
                   />
               )}
 

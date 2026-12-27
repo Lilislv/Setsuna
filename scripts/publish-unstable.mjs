@@ -161,6 +161,7 @@ const releaseInfo = readJson(RELEASE_INFO_PATH);
 const tauriConf = readJson(TAURI_CONF_PATH);
 const stableVersion = String(releaseInfo.displayVersion || '').trim();
 const productName = tauriConf.productName || 'Setsuna';
+const mainBin = tauriConf.mainBinaryName || productName;
 const prefix = `${nextPatch(stableVersion)}-unstable.`;
 
 const originalChangesText = existsSync(CHANGES_PATH) ? readFileSync(CHANGES_PATH, 'utf8') : null;
@@ -219,7 +220,7 @@ log('-------------------------------------------\n');
 // ---------- write + build ----------
 if (dryRun) {
     log(`[dry run] would write ${CHANGES_PATH}`);
-    log(`[dry run] would build: npm run tauri -- build --bundles nsis --config ${overridePath} -- --bin Setsuna`);
+    log(`[dry run] would build: npm run tauri -- build --bundles nsis --config ${overridePath} -- --bin ${mainBin}`);
     log(`          env: CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=2 VITE_SETSUNA_UNSTABLE_VERSION=${version}`);
     const keySource = process.env.TAURI_SIGNING_PRIVATE_KEY ? 'env TAURI_SIGNING_PRIVATE_KEY' : existsSync(LOCAL_KEY_PATH) ? '.tauri/setsuna-updater.key' : 'MISSING';
     log(`          signing key: ${keySource}`);
@@ -227,6 +228,10 @@ if (dryRun) {
     mkdirSync(WORK_DIR, { recursive: true });
     writeJson(CHANGES_PATH, changes);
     if (!skipBuild) {
+        if (process.platform === 'win32' && !existsSync(join(ROOT, 'src-tauri', 'bin', 'hari-engine.exe'))) {
+            if (originalChangesText !== null) writeFileSync(CHANGES_PATH, originalChangesText, 'utf8');
+            fail('Missing src-tauri/bin/hari-engine.exe. Run `node scripts/build-hari-engine.mjs` first.');
+        }
         writeJson(overridePath, { version, bundle: { createUpdaterArtifacts: true } });
         const env = {
             ...process.env,
@@ -245,7 +250,7 @@ if (dryRun) {
         log(`[build] ${version} …`);
         const status = run(
             'npm',
-            ['run', 'tauri', '--', 'build', '--bundles', 'nsis', '--config', overridePath, '--', '--bin', 'Setsuna'],
+            ['run', 'tauri', '--', 'build', '--bundles', 'nsis', '--config', overridePath, '--', '--bin', mainBin],
             { env, shell: process.platform === 'win32' },
         );
         if (status !== 0) {

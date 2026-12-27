@@ -122,6 +122,9 @@ test('local-only miss creates a card with a warning; local-first falls back to a
     assert.equal(result.result, 123); assert.ok(result.warning);
     assert.equal(calls.at(-1).params.note.audio, undefined);
     calls = native(null);
+    const silent = await addNote({ ...settings, ankiWarnMissingAudio: false }, note);
+    assert.equal(silent.result, 123); assert.equal(silent.warning, undefined);
+    calls = native(null);
     const fallback = globalThis.testInvoke;
     globalThis.testInvoke = async (command, args) => {
         if (command !== 'lookup_online_audio') return fallback(command, args);

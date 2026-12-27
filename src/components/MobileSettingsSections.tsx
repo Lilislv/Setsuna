@@ -504,6 +504,14 @@ export function MobileAnkiExtendedSettings({
                 />
             </label>
             <label className="mobile-setting-row">
+                <span>{isEn ? "Warn when card audio is missing" : "Предупреждать, если нет озвучки в карточке"}</span>
+                <input
+                    type="checkbox"
+                    checked={settings.ankiWarnMissingAudio ?? true}
+                    onChange={(e) => updateSetting("ankiWarnMissingAudio", e.target.checked)}
+                />
+            </label>
+            <label className="mobile-setting-row">
                 <span>{isEn ? "Allow duplicates in other decks" : "Разрешить дубли из других колод"}</span>
                 <input
                     type="checkbox"

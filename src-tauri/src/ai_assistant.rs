@@ -1,942 +1,670 @@
-//! Optional local AI explanations (desktop only).
+//! AI explanations through an API the user connects with their own key
+//! (desktop only).
 //!
-//! Nothing here ships in the installer except this code. When the user turns
-//! the feature on in Settings, Setsuna downloads two things into
-//! `<app data>/ai/`:
+//! Setsuna ships no key and runs no proxy: requests go straight from the
+//! user's computer to the provider they picked. OpenRouter, OpenAI, DeepSeek
+//! and "custom" (Ollama, LM Studio, any compatible server) speak the OpenAI
+//! chat-completions format; Claude uses its own Messages API.
 //!
-//! * the llama.cpp server (`llama-server`, Vulkan build, ~38 MB), pinned to a
-//!   tested release and verified by SHA-256;
-//! * a GGUF model (Gemma 4 E4B, ~5 GB), also verified by SHA-256.
+//! * Keys live in the system credential store and never reach the frontend,
+//!   the settings, backups or logs. The addresses of the known providers are
+//!   fixed here, so a key can't be sent anywhere else by changing a setting.
+//! * Answers are streamed to the frontend as `ai://chunk` events.
+//! * Commands fail with `"<kind>|<detail>"`; `aiErrorText` in
+//!   `src/utils/aiAssistant.ts` turns the kind into a readable message.
 //!
-//! `llama-server` runs as a hidden child process on a free localhost port and
-//! is started lazily on the first request. It is stopped after a few idle
-//! minutes, when the model is deleted and when Setsuna exits (on Windows the
-//! child also sits in a kill-on-close job object, so it never outlives us).
-//!
-//! Responses are streamed to the frontend as `ai://chunk` events.
-//!
-//! Android can't run downloaded executables, so the phone build will need
-//! llama.cpp linked into the app instead; that is a separate step.
+//! Older builds ran Gemma 4 locally through llama.cpp. That is gone; what is
+//! left is `ai_delete_local_data`, which frees the ~5 GB it downloaded.
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read as _;
+use std::fs;
+use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::io::AsyncWriteExt;
 
-const RUNTIME_TAG: &str = "b12590";
-const IDLE_SHUTDOWN: Duration = Duration::from_secs(10 * 60);
-const CONTEXT_TOKENS: u32 = 8192;
+const KEYRING_SERVICE: &str = "com.serichka.setsuna";
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// Reasoning counts towards these limits on most providers. OpenRouter also
+/// reserves credit for the whole limit, so it can't be simply "very large".
+const MAX_TOKENS: u32 = 8_000;
+const MAX_TOKENS_THINKING: u32 = 16_000;
 
-#[derive(Clone, Copy)]
-#[allow(dead_code)] // only one kind is used per platform
-enum ArchiveKind {
-    Zip,
-    TarGz,
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider {
+    OpenRouter,
+    OpenAi,
+    DeepSeek,
+    Anthropic,
+    Custom,
 }
 
-struct RuntimeAsset {
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
-    kind: ArchiveKind,
-}
+const PROVIDERS: [Provider; 5] = [
+    Provider::OpenRouter,
+    Provider::OpenAi,
+    Provider::DeepSeek,
+    Provider::Anthropic,
+    Provider::Custom,
+];
 
-fn runtime_asset() -> Option<RuntimeAsset> {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return Some(RuntimeAsset {
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12590/llama-b12590-bin-win-vulkan-x64.zip",
-        size: 38_853_424,
-        sha256: "4f11b151fb05e7e0b068893094e8db2406f9a258b3018020d2167c21322803b4",
-        kind: ArchiveKind::Zip,
-    });
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Some(RuntimeAsset {
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12590/llama-b12590-bin-ubuntu-vulkan-x64.tar.gz",
-        size: 36_867_078,
-        sha256: "3b9b3c8a6412523b2a75f87b81b97c2f7c690b66dcad42e9c23f5859402a8c3a",
-        kind: ArchiveKind::TarGz,
-    });
-    #[allow(unreachable_code)]
-    None
-}
+impl Provider {
+    fn parse(id: &str) -> Result<Self, String> {
+        PROVIDERS
+            .into_iter()
+            .find(|provider| provider.id() == id)
+            .ok_or_else(|| fail("other", format!("Unknown provider: {id}")))
+    }
 
-struct AiModel {
-    id: &'static str,
-    name: &'static str,
-    file: &'static str,
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
-    temperature: f32,
-    top_p: f32,
-    top_k: u32,
-}
-
-const MODELS: &[AiModel] = &[AiModel {
-    id: "gemma-4-e4b",
-    name: "Gemma 4 E4B",
-    file: "gemma-4-E4B-it-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
-    size: 4_977_171_584,
-    sha256: "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
-    temperature: 1.0,
-    top_p: 0.95,
-    top_k: 64,
-}];
-
-fn model_by_id(id: &str) -> Result<&'static AiModel, String> {
-    MODELS
-        .iter()
-        .find(|model| model.id == id)
-        .ok_or_else(|| format!("Unknown model: {id}"))
-}
-
-struct AiServer {
-    child: Child,
-    port: u16,
-    model_id: String,
-}
-
-pub struct AiState {
-    server: Mutex<Option<AiServer>>,
-    start_lock: tokio::sync::Mutex<()>,
-    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    download_cancel: Arc<AtomicBool>,
-    downloading: AtomicBool,
-    active_requests: AtomicU64,
-    last_used_ms: AtomicU64,
-}
-
-impl Default for AiState {
-    fn default() -> Self {
-        Self {
-            server: Mutex::new(None),
-            start_lock: tokio::sync::Mutex::new(()),
-            cancels: Mutex::new(HashMap::new()),
-            download_cancel: Arc::new(AtomicBool::new(false)),
-            downloading: AtomicBool::new(false),
-            active_requests: AtomicU64::new(0),
-            last_used_ms: AtomicU64::new(0),
+    fn id(self) -> &'static str {
+        match self {
+            Provider::OpenRouter => "openrouter",
+            Provider::OpenAi => "openai",
+            Provider::DeepSeek => "deepseek",
+            Provider::Anthropic => "anthropic",
+            Provider::Custom => "custom",
         }
+    }
+
+    fn base_url(self, custom: Option<&str>) -> Result<String, String> {
+        Ok(match self {
+            Provider::OpenRouter => "https://openrouter.ai/api/v1".into(),
+            Provider::OpenAi => "https://api.openai.com/v1".into(),
+            Provider::DeepSeek => "https://api.deepseek.com".into(),
+            Provider::Anthropic => "https://api.anthropic.com/v1".into(),
+            Provider::Custom => custom_base_url(custom.unwrap_or_default())?,
+        })
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn fail(kind: &str, detail: impl std::fmt::Display) -> String {
+    format!("{kind}|{detail}")
 }
 
+/// Is this host the user's own machine or local network?
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => host == "localhost" || !host.contains('.') || host.ends_with(".local") || host.ends_with(".lan"),
+    }
+}
+
+/// Checks a user-supplied address. Plain http is only for local servers: over
+/// the internet it would expose both the key and the text.
+fn custom_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return Err(fail("no_url", ""));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|e| fail("bad_url", e))?;
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "https" if !host.is_empty() => {}
+        "http" if is_local_host(host) => {}
+        "http" => return Err(fail("insecure_url", host)),
+        _ => return Err(fail("bad_url", trimmed)),
+    }
+    if url.query().is_some() || url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return Err(fail("bad_url", "Only the address itself, without ?, # or a login"));
+    }
+    Ok(trimmed.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+fn key_entry(provider: Provider) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, &format!("ai-{}", provider.id())).map_err(|e| fail("keyring", e))
+}
+
+fn read_key(provider: Provider) -> Result<Option<String>, String> {
+    match key_entry(provider)?.get_password() {
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(fail("keyring", error)),
+    }
+}
+
+/// The credential store can block (D-Bus on Linux), so it stays off the async threads.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| fail("other", e))?
+}
+
+/// The key for a request. Only a custom server may work without one.
+async fn key_for(provider: Provider) -> Result<Option<String>, String> {
+    let key = blocking(move || read_key(provider)).await?;
+    if key.is_none() && provider != Provider::Custom {
+        return Err(fail("no_key", ""));
+    }
+    Ok(key)
+}
+
+/// Saves the key of a provider; an empty one removes it.
+#[tauri::command]
+pub async fn ai_set_key(provider: String, key: String) -> Result<(), String> {
+    let provider = Provider::parse(&provider)?;
+    let key = key.trim().to_string();
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(fail("bad_key", ""));
+    }
+    blocking(move || {
+        let entry = key_entry(provider)?;
+        if key.is_empty() {
+            return match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(error) => Err(fail("keyring", error)),
+            };
+        }
+        entry.set_password(&key).map_err(|e| fail("keyring", e))
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Status and what the old local model left on the disk
+// ---------------------------------------------------------------------------
+
 fn ai_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("ai");
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("ai");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
 
-fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(ai_dir(app)?.join("runtime").join(RUNTIME_TAG))
-}
-
-fn default_models_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(ai_dir(app)?.join("models"))
-}
-
-fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(ai_dir(app)?.join("config.json"))
-}
-
-/// The folder chosen in Settings (any folder on the PC), or the app data default.
-fn configured_models_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let custom = fs::read_to_string(config_path(app)?)
+/// Exactly the files older builds created, never the rest of a folder the user picked.
+fn local_leftovers(ai_dir: &Path) -> Vec<PathBuf> {
+    const MODEL: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
+    let mut folders = vec![ai_dir.join("models")];
+    let custom = fs::read_to_string(ai_dir.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|config| config.get("modelsDir").and_then(Value::as_str).map(str::to_string))
-        .filter(|dir| !dir.trim().is_empty());
-    match custom {
-        Some(dir) => Ok(PathBuf::from(dir)),
-        None => default_models_dir(app),
-    }
-}
-
-fn models_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = configured_models_dir(app)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Can't use the model folder {}: {e}", dir.display()))?;
-    Ok(dir)
-}
-
-fn server_exe_name() -> &'static str {
-    if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    }
-}
-
-fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            subdirs.push(path);
-        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
-            return Some(path);
-        }
-    }
-    if depth == 0 {
-        return None;
-    }
-    subdirs
-        .into_iter()
-        .find_map(|sub| find_file(&sub, name, depth - 1))
-}
-
-fn installed_server_exe(app: &AppHandle) -> Option<PathBuf> {
-    let dir = runtime_dir(app).ok()?;
-    if !dir.join(".ok").exists() {
-        return None;
-    }
-    find_file(&dir, server_exe_name(), 3)
-}
-
-fn model_path(app: &AppHandle, model: &AiModel) -> Result<PathBuf, String> {
-    Ok(models_dir(app)?.join(model.file))
-}
-
-fn model_installed(app: &AppHandle, model: &AiModel) -> bool {
-    let Ok(path) = model_path(app, model) else {
-        return false;
-    };
-    let ok_marker = path.with_extension("gguf.ok");
-    ok_marker.exists()
-        && fs::metadata(&path)
-            .map(|m| m.len() == model.size)
-            .unwrap_or(false)
-}
-
-fn part_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    path.with_file_name(name)
-}
-
-// ---------------------------------------------------------------------------
-// Status
-// ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn ai_status(app: AppHandle, state: State<'_, AiState>) -> Result<Value, String> {
-    let running = state
-        .server
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|s| s.model_id.clone()));
-    let models: Vec<Value> = MODELS
+        .and_then(|config| config.get("modelsDir").and_then(Value::as_str).map(PathBuf::from))
+        .filter(|dir| dir.is_absolute());
+    folders.extend(custom);
+    let mut paths: Vec<PathBuf> = folders
         .iter()
-        .map(|model| {
-            let path = model_path(&app, model).ok();
-            let partial = path
-                .as_ref()
-                .and_then(|p| fs::metadata(part_path(p)).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            json!({
-                "id": model.id,
-                "name": model.name,
-                "sizeBytes": model.size,
-                "installed": model_installed(&app, model),
-                "partialBytes": partial,
-            })
-        })
+        .flat_map(|dir| ["", ".part", ".ok"].map(|suffix| dir.join(format!("{MODEL}{suffix}"))))
         .collect();
-    let models_dir = configured_models_dir(&app).map(|d| d.display().to_string()).unwrap_or_default();
-    let default_dir = default_models_dir(&app).map(|d| d.display().to_string()).unwrap_or_default();
-    Ok(json!({
-        "modelsDir": models_dir,
-        "defaultModelsDir": default_dir,
-        "supported": runtime_asset().is_some(),
-        "runtimeInstalled": installed_server_exe(&app).is_some(),
-        "models": models,
-        "running": running,
-        "downloading": state.downloading.load(Ordering::SeqCst),
-    }))
+    paths.push(ai_dir.join("runtime"));
+    paths.push(ai_dir.join("server.log"));
+    paths.retain(|path| path.exists());
+    paths
 }
 
-/// Copies a file with progress, then removes the original (works across drives).
-fn move_file(app: &AppHandle, from: &Path, to: &Path, total: u64) -> Result<(), String> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+fn size_of(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
     }
-    let mut input = File::open(from).map_err(|e| e.to_string())?;
-    let temporary = part_path(to);
-    let mut output = File::create(&temporary).map_err(|e| format!("Can't write to {}: {e}", to.display()))?;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    let mut done = 0u64;
-    let mut last = Instant::now();
-    loop {
-        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        std::io::Write::write_all(&mut output, &buf[..n]).map_err(|e| format!("Disk write failed: {e}"))?;
-        done += n as u64;
-        if last.elapsed() >= Duration::from_millis(250) {
-            last = Instant::now();
-            emit_download(app, "move", done, total, None);
-        }
-    }
-    drop(output);
-    fs::rename(&temporary, to).map_err(|e| e.to_string())?;
-    fs::remove_file(from).map_err(|e| e.to_string())
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|entry| size_of(&entry.path())).sum())
+        .unwrap_or(0)
 }
 
-/// Sets the folder for AI models (`None` = back to the app data default) and
-/// moves already downloaded models there.
 #[tauri::command]
-pub async fn ai_set_models_dir(app: AppHandle, state: State<'_, AiState>, dir: Option<String>) -> Result<String, String> {
-    if state.downloading.load(Ordering::SeqCst) {
-        return Err("Wait for the download to finish first".into());
-    }
-    let old_dir = configured_models_dir(&app)?;
-    let new_dir = match dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => default_models_dir(&app)?,
-    };
-    fs::create_dir_all(&new_dir).map_err(|e| format!("Can't use the folder {}: {e}", new_dir.display()))?;
-    let same = fs::canonicalize(&old_dir).ok().zip(fs::canonicalize(&new_dir).ok()).is_some_and(|(a, b)| a == b);
-    if !same {
-        stop_server(&state);
-        let app2 = app.clone();
-        let (old2, new2) = (old_dir.clone(), new_dir.clone());
-        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            for model in MODELS {
-                let from = old2.join(model.file);
-                let to = new2.join(model.file);
-                if from.exists() && !to.exists() {
-                    move_file(&app2, &from, &to, model.size)?;
-                }
-                for suffix in ["gguf.ok"] {
-                    let marker_from = from.with_extension(suffix);
-                    if marker_from.exists() {
-                        let _ = fs::rename(&marker_from, to.with_extension(suffix))
-                            .or_else(|_| fs::copy(&marker_from, to.with_extension(suffix)).map(|_| ()).and_then(|_| fs::remove_file(&marker_from)));
-                    }
-                }
-                let _ = fs::remove_file(part_path(&from));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        emit_download(&app, "moved", 0, 0, None);
-    }
-    let is_default = default_models_dir(&app).ok().is_some_and(|d| d == new_dir);
-    let config = json!({ "modelsDir": if is_default { String::new() } else { new_dir.display().to_string() } });
-    fs::write(config_path(&app)?, config.to_string()).map_err(|e| e.to_string())?;
-    Ok(new_dir.display().to_string())
+pub async fn ai_status(app: AppHandle) -> Result<Value, String> {
+    let dir = ai_dir(&app)?;
+    blocking(move || {
+        let mut keys = serde_json::Map::new();
+        let mut key_error = None;
+        for provider in PROVIDERS {
+            let saved = read_key(provider).unwrap_or_else(|error| {
+                key_error = Some(error);
+                None
+            });
+            keys.insert(provider.id().into(), json!(saved.is_some()));
+        }
+        let local_bytes: u64 = local_leftovers(&dir).iter().map(|path| size_of(path)).sum();
+        Ok(json!({ "keys": keys, "keyError": key_error, "localBytes": local_bytes }))
+    })
+    .await
 }
 
-// ---------------------------------------------------------------------------
-// Downloads
-// ---------------------------------------------------------------------------
-
-fn emit_download(app: &AppHandle, stage: &str, received: u64, total: u64, error: Option<&str>) {
-    let _ = app.emit(
-        "ai://download",
-        json!({ "stage": stage, "received": received, "total": total, "error": error }),
-    );
-}
-
-async fn download_resumable(
-    app: &AppHandle,
-    url: &str,
-    dest: &Path,
-    size: u64,
-    stage: &str,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    let client = crate::http_client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let part = part_path(dest);
-    let mut last_error = String::new();
-    for _attempt in 0..6 {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
+#[tauri::command]
+pub async fn ai_delete_local_data(app: AppHandle) -> Result<(), String> {
+    let dir = ai_dir(&app)?;
+    blocking(move || {
+        for path in local_leftovers(&dir) {
+            let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            removed.map_err(|e| fail("other", format!("{}: {e}", path.display())))?;
         }
-        let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        if have > size {
-            let _ = fs::remove_file(&part);
-            have = 0;
-        }
-        if have == size {
-            break;
-        }
-        emit_download(app, stage, have, size, None);
-        let mut request = client.get(url);
-        if have > 0 {
-            request = request.header("Range", format!("bytes={have}-"));
-        }
-        let mut response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = error.without_url().to_string();
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            last_error = format!("HTTP {status}");
-            if status.is_server_error() || status.as_u16() == 429 {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-            return Err(last_error);
-        }
-        // A server that ignores Range sends the whole file again.
-        let resumed = have > 0 && status.as_u16() == 206;
-        let mut file = if resumed {
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&part)
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            have = 0;
-            tokio::fs::File::create(&part)
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        let mut received = have;
-        let mut last_emit = Instant::now();
-        let result: Result<(), String> = loop {
-            if cancel.load(Ordering::SeqCst) {
-                break Err("cancelled".into());
-            }
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    if let Err(error) = file.write_all(&chunk).await {
-                        break Err(format!("Disk write failed: {error}"));
-                    }
-                    received += chunk.len() as u64;
-                    if last_emit.elapsed() >= Duration::from_millis(250) {
-                        last_emit = Instant::now();
-                        emit_download(app, stage, received, size, None);
-                    }
-                }
-                Ok(None) => break Ok(()),
-                Err(error) => break Err(error.without_url().to_string()),
-            }
-        };
-        let _ = file.flush().await;
-        drop(file);
-        match result {
-            Ok(()) => {}
-            Err(error) if error == "cancelled" || error.starts_with("Disk write") => {
-                return Err(error)
-            }
-            Err(error) => {
-                last_error = error;
-                continue;
-            }
-        }
-        if fs::metadata(&part).map(|m| m.len()).unwrap_or(0) >= size {
-            break;
-        }
-    }
-    let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if have != size {
-        return Err(if last_error.is_empty() {
-            format!("Download incomplete ({have} of {size} bytes)")
-        } else {
-            last_error
-        });
-    }
-    emit_download(app, stage, size, size, None);
-    Ok(())
-}
-
-fn sha256_file(path: &Path, app: &AppHandle, total: u64, cancel: &AtomicBool) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    let mut done = 0u64;
-    let mut last_emit = Instant::now();
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        if last_emit.elapsed() >= Duration::from_millis(250) {
-            last_emit = Instant::now();
-            emit_download(app, "verify", done, total, None);
-        }
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-async fn verify_part(app: &AppHandle, dest: &Path, size: u64, sha256: &str, cancel: Arc<AtomicBool>) -> Result<(), String> {
-    let part = part_path(dest);
-    let app2 = app.clone();
-    let part2 = part.clone();
-    let digest = tauri::async_runtime::spawn_blocking(move || sha256_file(&part2, &app2, size, &cancel))
-        .await
-        .map_err(|e| e.to_string())??;
-    if digest != sha256 {
-        let _ = fs::remove_file(&part);
-        return Err("Checksum mismatch: the file was corrupted, please download again".into());
-    }
-    Ok(())
-}
-
-async fn install_runtime(app: &AppHandle, cancel: Arc<AtomicBool>) -> Result<(), String> {
-    if installed_server_exe(app).is_some() {
-        return Ok(());
-    }
-    let asset = runtime_asset().ok_or("Local AI is not supported on this platform yet")?;
-    let dir = runtime_dir(app)?;
-    let archive = ai_dir(app)?.join(format!(
-        "llama-{RUNTIME_TAG}.{}",
-        match asset.kind {
-            ArchiveKind::Zip => "zip",
-            ArchiveKind::TarGz => "tar.gz",
-        }
-    ));
-    download_resumable(app, asset.url, &archive, asset.size, "runtime", &cancel).await?;
-    verify_part(app, &archive, asset.size, asset.sha256, cancel.clone()).await?;
-    let part = part_path(&archive);
-    let kind = asset.kind;
-    let dir2 = dir.clone();
-    emit_download(app, "extract", 0, 0, None);
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let _ = fs::remove_dir_all(&dir2);
-        fs::create_dir_all(&dir2).map_err(|e| e.to_string())?;
-        let file = File::open(&part).map_err(|e| e.to_string())?;
-        match kind {
-            ArchiveKind::Zip => {
-                let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-                zip.extract(&dir2).map_err(|e| e.to_string())?;
-            }
-            ArchiveKind::TarGz => {
-                let gz = flate2::read::GzDecoder::new(file);
-                tar::Archive::new(gz).unpack(&dir2).map_err(|e| e.to_string())?;
-            }
-        }
-        fs::write(dir2.join(".ok"), RUNTIME_TAG).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&part);
+        // Only an empty folder goes away here.
+        let _ = fs::remove_dir(dir.join("models"));
+        let _ = fs::remove_file(dir.join("config.json"));
         Ok(())
     })
     .await
-    .map_err(|e| e.to_string())??;
-    if installed_server_exe(app).is_none() {
-        return Err("llama-server was not found in the downloaded archive".into());
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn ai_download_model(app: AppHandle, state: State<'_, AiState>, model_id: String) -> Result<(), String> {
-    let model = model_by_id(&model_id)?;
-    if state.downloading.swap(true, Ordering::SeqCst) {
-        return Err("A download is already running".into());
-    }
-    state.download_cancel.store(false, Ordering::SeqCst);
-    let cancel = state.download_cancel.clone();
-    let result: Result<(), String> = async {
-        install_runtime(&app, cancel.clone()).await?;
-        if !model_installed(&app, model) {
-            let path = model_path(&app, model)?;
-            download_resumable(&app, model.url, &path, model.size, "model", &cancel).await?;
-            verify_part(&app, &path, model.size, model.sha256, cancel.clone()).await?;
-            fs::rename(part_path(&path), &path).map_err(|e| e.to_string())?;
-            fs::write(path.with_extension("gguf.ok"), model.sha256).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-    .await;
-    state.downloading.store(false, Ordering::SeqCst);
-    match &result {
-        Ok(()) => emit_download(&app, "done", model.size, model.size, None),
-        Err(error) if error == "cancelled" => emit_download(&app, "cancelled", 0, 0, None),
-        Err(error) => emit_download(&app, "error", 0, 0, Some(error)),
-    }
-    result
-}
-
-#[tauri::command]
-pub fn ai_cancel_download(state: State<'_, AiState>) {
-    state.download_cancel.store(true, Ordering::SeqCst);
-}
-
-#[tauri::command]
-pub fn ai_delete_model(app: AppHandle, state: State<'_, AiState>, model_id: String) -> Result<(), String> {
-    let model = model_by_id(&model_id)?;
-    stop_server(&state);
-    let path = model_path(&app, model)?;
-    for file in [path.clone(), part_path(&path), path.with_extension("gguf.ok")] {
-        if file.exists() {
-            fs::remove_file(&file).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// llama-server process
+// Requests
 // ---------------------------------------------------------------------------
 
-fn stop_server(state: &AiState) {
-    if let Ok(mut guard) = state.server.lock() {
-        if let Some(mut server) = guard.take() {
-            let _ = server.child.kill();
-            let _ = server.child.wait();
-        }
-    }
+struct ChatRequest {
+    provider: Provider,
+    base_url: String,
+    key: Option<String>,
+    model: String,
+    messages: Vec<Value>,
+    think: bool,
+    max_tokens: u32,
 }
 
-/// Stops the model server. Called when Setsuna exits.
-pub fn shutdown(app: &AppHandle) {
-    if let Some(state) = app.try_state::<AiState>() {
-        stop_server(&state);
-    }
+/// Claude models from before the effort setting; they would reject it.
+fn claude_without_effort(model: &str) -> bool {
+    ["claude-3", "claude-haiku-4", "claude-sonnet-4-0", "claude-sonnet-4-2", "claude-sonnet-4-5", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
 }
 
-fn free_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
-}
-
-#[cfg(target_os = "windows")]
-fn attach_kill_on_close(child: &Child) {
-    use std::os::windows::io::AsRawHandle;
-    use std::sync::OnceLock;
-    use winapi::um::jobapi2::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject};
-    use winapi::um::winnt::{
-        JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    static JOB: OnceLock<usize> = OnceLock::new();
-    let job = *JOB.get_or_init(|| unsafe {
-        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-        if job.is_null() {
-            return 0;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &mut info as *mut _ as *mut _,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        // The handle is intentionally never closed: it closes when Setsuna
-        // exits, and the job then kills the model server with it.
-        job as usize
-    });
-    if job != 0 {
-        unsafe {
-            AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
-        }
-    }
-}
-
-fn log_tail(path: &Path) -> String {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().rev().take(6).collect();
-    lines.into_iter().rev().collect::<Vec<_>>().join("\n")
-}
-
-async fn ensure_server(app: &AppHandle, state: &AiState, model: &AiModel) -> Result<u16, String> {
-    let _guard = state.start_lock.lock().await;
-    {
-        let mut guard = state.server.lock().map_err(|e| e.to_string())?;
-        if let Some(server) = guard.as_mut() {
-            let alive = matches!(server.child.try_wait(), Ok(None));
-            if alive && server.model_id == model.id {
-                return Ok(server.port);
-            }
-        }
-    }
-    stop_server(state);
-
-    let exe = installed_server_exe(app).ok_or("The AI runtime is not installed. Download it in Settings")?;
-    if !model_installed(app, model) {
-        return Err(format!("{} is not downloaded. Download it in Settings", model.name));
-    }
-    let model_file = model_path(app, model)?;
-    let port = free_port()?;
-    let log_path = ai_dir(app)?.join("server.log");
-    let log = File::create(&log_path).map_err(|e| e.to_string())?;
-    let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-
-    let mut command = Command::new(&exe);
-    command
-        .arg("-m")
-        .arg(&model_file)
-        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(["-c", &CONTEXT_TOKENS.to_string(), "-np", "1", "-ngl", "99"])
-        .args(["--jinja", "--no-ui"])
-        .current_dir(&exe_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-        let joined = if existing.is_empty() {
-            exe_dir.display().to_string()
-        } else {
-            format!("{}:{existing}", exe_dir.display())
-        };
-        command.env("LD_LIBRARY_PATH", joined);
-    }
-    let child = command
-        .spawn()
-        .map_err(|e| format!("Failed to start llama-server: {e}"))?;
-    #[cfg(target_os = "windows")]
-    attach_kill_on_close(&child);
-    {
-        let mut guard = state.server.lock().map_err(|e| e.to_string())?;
-        *guard = Some(AiServer {
-            child,
-            port,
-            model_id: model.id.to_string(),
+/// The request body. `extras` are the tuning fields a model or a server may not
+/// know; the request is repeated without them when it is refused as malformed.
+fn chat_body(request: &ChatRequest, extras: bool) -> Value {
+    let effort = if request.think { "high" } else { "low" };
+    if request.provider == Provider::Anthropic {
+        let is_system = |message: &&Value| message["role"] == "system";
+        let system: Vec<&str> = request.messages.iter().filter(is_system).filter_map(|m| m["content"].as_str()).collect();
+        let messages: Vec<&Value> = request.messages.iter().filter(|m| !is_system(m)).collect();
+        let mut body = json!({
+            "model": request.model,
+            "max_tokens": request.max_tokens,
+            "stream": true,
+            "messages": messages,
         });
+        if !system.is_empty() {
+            body["system"] = json!(system.join("\n\n"));
+        }
+        if extras && !claude_without_effort(&request.model) {
+            body["output_config"] = json!({ "effort": effort });
+        }
+        return body;
     }
 
-    let client = crate::http_client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let health = format!("http://127.0.0.1:{port}/health");
-    let started = Instant::now();
-    loop {
-        {
-            let mut guard = state.server.lock().map_err(|e| e.to_string())?;
-            let exited = match guard.as_mut() {
-                Some(server) => !matches!(server.child.try_wait(), Ok(None)),
-                None => true,
-            };
-            if exited {
-                guard.take();
-                return Err(format!("llama-server stopped while loading the model:\n{}", log_tail(&log_path)));
-            }
-        }
-        if let Ok(response) = client.get(&health).send().await {
-            if response.status().is_success() {
-                return Ok(port);
-            }
-        }
-        if started.elapsed() > Duration::from_secs(240) {
-            stop_server(state);
-            return Err("The model took too long to load".into());
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-}
-
-/// Stops an idle model server so it doesn't hold ~5 GB of memory.
-pub fn start_idle_reaper(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(30));
-        let Some(state) = app.try_state::<AiState>() else {
-            continue;
-        };
-        let running = state
-            .server
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
-        if !running || state.active_requests.load(Ordering::SeqCst) > 0 {
-            continue;
-        }
-        let idle = now_ms().saturating_sub(state.last_used_ms.load(Ordering::SeqCst));
-        if idle >= IDLE_SHUTDOWN.as_millis() as u64 {
-            stop_server(&state);
-        }
+    let mut body = json!({
+        "model": request.model,
+        "stream": true,
+        "messages": request.messages,
     });
+    let limit = if request.provider == Provider::OpenAi { "max_completion_tokens" } else { "max_tokens" };
+    body[limit] = json!(request.max_tokens);
+    if !extras {
+        return body;
+    }
+    body["stream_options"] = json!({ "include_usage": true });
+    match request.provider {
+        Provider::OpenRouter => body["reasoning"] = json!({ "effort": effort }),
+        Provider::OpenAi => body["reasoning_effort"] = json!(effort),
+        Provider::DeepSeek => {
+            body["thinking"] = json!({ "type": if request.think { "enabled" } else { "disabled" } });
+            if request.think {
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
+        Provider::Custom if request.think => body["reasoning_effort"] = json!(effort),
+        Provider::Custom | Provider::Anthropic => {}
+    }
+    body
 }
 
-#[tauri::command]
-pub fn ai_stop(state: State<'_, AiState>) {
-    stop_server(&state);
+fn http_client() -> Result<reqwest::Client, String> {
+    crate::http_client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(300))
+        // A redirect must not carry the text to another address.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| fail("other", e))
+}
+
+fn with_auth(builder: reqwest::RequestBuilder, provider: Provider, key: Option<&str>) -> reqwest::RequestBuilder {
+    let builder = match key {
+        Some(key) => builder.bearer_auth(key),
+        None => builder,
+    };
+    match provider {
+        Provider::Anthropic => builder.header("anthropic-version", ANTHROPIC_VERSION),
+        Provider::OpenRouter => builder.header("X-Title", "Setsuna"),
+        _ => builder,
+    }
+}
+
+fn network_error(error: reqwest::Error) -> String {
+    let kind = if error.is_timeout() { "timeout" } else { "network" };
+    // reqwest's own text is just "error sending request"; the cause says why.
+    let error = error.without_url();
+    let mut detail = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        detail = cause.to_string();
+        source = cause.source();
+    }
+    fail(kind, detail)
+}
+
+/// Sorts a provider's refusal into the kinds the interface can explain.
+fn api_error(status: u16, body: &str, key: Option<&str>) -> String {
+    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    // Ollama answers {"error": "text"}, everyone else {"error": {"message", "type", "code"}}.
+    let error = &parsed["error"];
+    let message = error["message"].as_str().or(error.as_str()).unwrap_or(body);
+    let mut detail: String = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Some providers quote the key back; errors are shown and kept in the history.
+    if let Some(key) = key.filter(|key| !key.is_empty()) {
+        detail = detail.replace(key, "…");
+    }
+    let detail: String = detail.chars().take(300).collect();
+    let code = format!(
+        "{} {}",
+        error["code"].as_str().unwrap_or_default(),
+        error["type"].as_str().unwrap_or_default()
+    );
+    let out_of_money = ["insufficient_quota", "balance_exhausted", "limit_exceeded", "billing"];
+    let kind = match status {
+        401 => "auth",
+        402 => "billing",
+        403 => "forbidden",
+        404 => "not_found",
+        // "limit_exceeded" also ends the name of plain rate limits.
+        429 if !code.contains("rate_limit_exceeded") && out_of_money.iter().any(|word| code.contains(word)) => "billing",
+        429 => "rate",
+        408 | 504 => "timeout",
+        500..=599 => "server",
+        _ => "other",
+    };
+    fail(kind, format!("{status}: {detail}"))
+}
+
+/// Runs `future`, giving up as soon as the request is cancelled. A model can
+/// think for minutes without sending anything, so waiting for data isn't enough.
+async fn or_cancelled<F: Future>(cancel: &AtomicBool, future: F) -> Option<F::Output> {
+    let mut future = Box::pin(future);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Ok(output) = tokio::time::timeout(Duration::from_millis(150), &mut future).await {
+            return Some(output);
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Answer {
+    content: String,
+    reasoning_chars: usize,
+    finish: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cancelled: bool,
+}
+
+/// One decoded stream event: the new text and the new reasoning.
+fn read_event(event: &Value, answer: &mut Answer, key: Option<&str>) -> Result<(String, String), String> {
+    if !event["error"].is_null() {
+        let code = event["error"]["code"].as_u64();
+        let status = code.unwrap_or(match event["error"]["type"].as_str() {
+            Some("rate_limit_error") => 429,
+            _ => 503,
+        });
+        return Err(api_error(status as u16, &event.to_string(), key));
+    }
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+
+    // Claude Messages API.
+    match event["type"].as_str() {
+        Some("message_start") => {
+            answer.input_tokens = event["message"]["usage"]["input_tokens"].as_u64();
+            return Ok(Default::default());
+        }
+        Some("content_block_delta") => {
+            return Ok((text(&event["delta"]["text"]), text(&event["delta"]["thinking"])));
+        }
+        Some("message_delta") => {
+            answer.finish = event["delta"]["stop_reason"].as_str().map(str::to_string).or(answer.finish.take());
+            answer.output_tokens = event["usage"]["output_tokens"].as_u64().or(answer.output_tokens);
+            return Ok(Default::default());
+        }
+        _ => {}
+    }
+
+    // Chat completions.
+    let usage = &event["usage"];
+    answer.input_tokens = usage["prompt_tokens"].as_u64().or(answer.input_tokens);
+    answer.output_tokens = usage["completion_tokens"].as_u64().or(answer.output_tokens);
+    let choice = &event["choices"][0];
+    if let Some(finish) = choice["finish_reason"].as_str() {
+        answer.finish = Some(finish.to_string());
+    }
+    let delta = &choice["delta"];
+    let mut thought = text(&delta["reasoning_content"]);
+    if thought.is_empty() {
+        thought = text(&delta["reasoning"]);
+    }
+    Ok((text(&delta["content"]), thought))
+}
+
+async fn send_chat(request: &ChatRequest, cancel: &AtomicBool) -> Result<Option<reqwest::Response>, String> {
+    let path = if request.provider == Provider::Anthropic { "messages" } else { "chat/completions" };
+    let url = format!("{}/{path}", request.base_url);
+    let client = http_client()?;
+    let key = request.key.as_deref();
+    for extras in [true, false] {
+        let body = serde_json::to_vec(&chat_body(request, extras)).map_err(|e| fail("other", e))?;
+        let builder = with_auth(client.post(&url), request.provider, key)
+            .header("Content-Type", "application/json")
+            .body(body);
+        let Some(response) = or_cancelled(cancel, builder.send()).await else {
+            return Ok(None);
+        };
+        let response = response.map_err(network_error)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Some(response));
+        }
+        if extras && matches!(status.as_u16(), 400 | 422) {
+            continue;
+        }
+        let text = response.text().await.unwrap_or_default();
+        return Err(api_error(status.as_u16(), &text, key));
+    }
+    unreachable!("the last attempt always returns")
+}
+
+/// Sends a request and reads the streamed answer, passing on each new piece.
+async fn stream_chat(request: &ChatRequest, cancel: &AtomicBool, mut on_piece: impl FnMut(&str, &str)) -> Result<Answer, String> {
+    let mut answer = Answer::default();
+    let Some(mut response) = send_chat(request, cancel).await? else {
+        answer.cancelled = true;
+        return Ok(answer);
+    };
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut ended = false;
+    while !ended {
+        let Some(chunk) = or_cancelled(cancel, response.chunk()).await else {
+            answer.cancelled = true;
+            return Ok(answer);
+        };
+        match chunk.map_err(network_error)? {
+            Some(chunk) => buffer.extend_from_slice(&chunk),
+            None => {
+                // The last line may come without a line break.
+                buffer.push(b'\n');
+                ended = true;
+            }
+        }
+        while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                ended = true;
+                break;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let (text, thought) = read_event(&event, &mut answer, request.key.as_deref())?;
+            if !text.is_empty() || !thought.is_empty() {
+                answer.content.push_str(&text);
+                answer.reasoning_chars += thought.chars().count();
+                on_piece(&text, &thought);
+            }
+        }
+    }
+    if matches!(answer.finish.as_deref(), Some("refusal" | "content_filter")) {
+        return Err(fail("refusal", ""));
+    }
+    if answer.content.trim().is_empty() {
+        let truncated = matches!(answer.finish.as_deref(), Some("length" | "max_tokens"));
+        return Err(fail(if truncated { "too_long" } else { "empty" }, ""));
+    }
+    Ok(answer)
 }
 
 // ---------------------------------------------------------------------------
-// Chat
+// Commands
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+pub struct AiState {
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+/// Forgets the request however it ends.
 struct ActiveGuard<'a>(&'a AiState, String);
 
 impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
-        self.0.active_requests.fetch_sub(1, Ordering::SeqCst);
-        self.0.last_used_ms.store(now_ms(), Ordering::SeqCst);
         if let Ok(mut cancels) = self.0.cancels.lock() {
             cancels.remove(&self.1);
         }
     }
 }
 
-fn emit_chunk(app: &AppHandle, request_id: &str, content: &str, reasoning: &str) {
-    let _ = app.emit(
-        "ai://chunk",
-        json!({ "requestId": request_id, "content": content, "reasoning": reasoning }),
-    );
-}
-
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn ai_chat(
     app: AppHandle,
     state: State<'_, AiState>,
     request_id: String,
-    model_id: String,
-    messages: Value,
+    provider: String,
+    base_url: Option<String>,
+    model: String,
+    messages: Vec<Value>,
     think: bool,
-    max_tokens: Option<u32>,
 ) -> Result<Value, String> {
-    let model = model_by_id(&model_id)?;
+    let provider = Provider::parse(&provider)?;
+    let model = model.trim().to_string();
+    if model.is_empty() {
+        return Err(fail("no_model", ""));
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     state
         .cancels
         .lock()
         .map_err(|e| e.to_string())?
         .insert(request_id.clone(), cancel.clone());
-    state.active_requests.fetch_add(1, Ordering::SeqCst);
     let _active = ActiveGuard(&state, request_id.clone());
 
-    let _ = app.emit("ai://status", json!({ "requestId": request_id, "phase": "loading" }));
-    let port = ensure_server(&app, &state, model).await?;
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(json!({ "content": "", "cancelled": true }));
-    }
-    let _ = app.emit("ai://status", json!({ "requestId": request_id, "phase": "generating" }));
-
-    let body = json!({
-        "messages": messages,
-        "stream": true,
-        "max_tokens": max_tokens.unwrap_or(if think { 6000 } else { 1500 }),
-        "temperature": model.temperature,
-        "top_p": model.top_p,
-        "top_k": model.top_k,
-        "chat_template_kwargs": { "enable_thinking": think },
-    });
-    let client = crate::http_client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut response = client
-        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
-        .send()
-        .await
-        .map_err(|e| format!("The model server didn't answer: {}", e.without_url()))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        return Err(format!("Model error {status}: {}", text.chars().take(300).collect::<String>()));
-    }
-
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut content = String::new();
-    let mut reasoning_chars = 0usize;
-    let mut finish = Value::Null;
-    let mut timings = Value::Null;
-    let mut cancelled = false;
-    'stream: loop {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => return Err(format!("Stream interrupted: {}", error.without_url())),
-        };
-        buffer.extend_from_slice(&chunk);
-        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break 'stream;
-            }
-            let Ok(event) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(t) = event.get("timings") {
-                timings = t.clone();
-            }
-            let Some(choice) = event.get("choices").and_then(|c| c.get(0)) else {
-                continue;
-            };
-            if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
-                finish = reason.clone();
-            }
-            let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
-            let text = delta.get("content").and_then(Value::as_str).unwrap_or("");
-            let thought = delta
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !text.is_empty() || !thought.is_empty() {
-                content.push_str(text);
-                reasoning_chars += thought.chars().count();
-                emit_chunk(&app, &request_id, text, thought);
-            }
-        }
-    }
+    let request = ChatRequest {
+        provider,
+        base_url: provider.base_url(base_url.as_deref())?,
+        key: key_for(provider).await?,
+        model,
+        messages,
+        think,
+        max_tokens: if think { MAX_TOKENS_THINKING } else { MAX_TOKENS },
+    };
+    let answer = stream_chat(&request, &cancel, |content, reasoning| {
+        let _ = app.emit("ai://chunk", json!({ "requestId": request_id, "content": content, "reasoning": reasoning }));
+    })
+    .await?;
     Ok(json!({
-        "content": content,
-        "reasoningChars": reasoning_chars,
-        "finish": finish,
-        "tokens": timings.get("predicted_n"),
-        "tokensPerSecond": timings.get("predicted_per_second"),
-        "cancelled": cancelled,
+        "content": answer.content,
+        "reasoningChars": answer.reasoning_chars,
+        "truncated": matches!(answer.finish.as_deref(), Some("length" | "max_tokens")),
+        "inputTokens": answer.input_tokens,
+        "outputTokens": answer.output_tokens,
+        "cancelled": answer.cancelled,
     }))
 }
 
 #[tauri::command]
 pub fn ai_cancel(state: State<'_, AiState>, request_id: String) {
     if let Ok(cancels) = state.cancels.lock() {
-        if let Some(flag) = cancels.get(&request_id) {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(cancel) = cancels.get(&request_id) {
+            cancel.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Picks the models that can chat from a provider's list.
+fn chat_models(provider: Provider, list: &Value) -> Vec<Value> {
+    let not_chat = ["embedding", "whisper", "tts", "audio", "realtime", "image", "transcribe", "moderation", "sora", "dall-e", "babbage", "davinci", "instruct"];
+    let price = |value: &Value| value.as_str().and_then(|p| p.parse::<f64>().ok()).filter(|p| *p >= 0.0).map(|p| p * 1e6);
+    let mut models: Vec<Value> = list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model["id"].as_str()?;
+            let chat = match provider {
+                Provider::OpenAi => !not_chat.iter().any(|word| id.contains(word)),
+                // ":batch" models don't answer right away.
+                Provider::OpenRouter => {
+                    !id.ends_with(":batch")
+                        && model["architecture"]["output_modalities"]
+                            .as_array()
+                            .map_or(true, |kinds| kinds.len() == 1 && kinds[0] == "text")
+                }
+                _ => true,
+            };
+            chat.then(|| {
+                json!({
+                    "id": id,
+                    "name": model["name"].as_str().or(model["display_name"].as_str()),
+                    "inputPrice": price(&model["pricing"]["prompt"]),
+                    "outputPrice": price(&model["pricing"]["completion"]),
+                })
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    models
+}
+
+#[tauri::command]
+pub async fn ai_list_models(provider: String, base_url: Option<String>) -> Result<Vec<Value>, String> {
+    let provider = Provider::parse(&provider)?;
+    let base_url = provider.base_url(base_url.as_deref())?;
+    let key = key_for(provider).await?;
+    let query = if provider == Provider::Anthropic { "?limit=1000" } else { "" };
+    let response = with_auth(http_client()?.get(format!("{base_url}/models{query}")), provider, key.as_deref())
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(network_error)?;
+    let status = response.status();
+    let text = response.text().await.map_err(network_error)?;
+    if !status.is_success() {
+        return Err(api_error(status.as_u16(), &text, key.as_deref()));
+    }
+    let list: Value = serde_json::from_str(&text).map_err(|_| fail("bad_url", ""))?;
+    Ok(chat_models(provider, &list))
 }
 
 // ---------------------------------------------------------------------------
@@ -959,4 +687,191 @@ pub fn ai_history_save(app: AppHandle, data: Value) -> Result<(), String> {
     let text = serde_json::to_string(&data).map_err(|e| e.to_string())?;
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
     fs::rename(&tmp, dir.join("history.json")).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn request(provider: Provider, base_url: &str, think: bool) -> ChatRequest {
+        ChatRequest {
+            provider,
+            base_url: base_url.into(),
+            key: Some("sk-secret".into()),
+            model: "some-model".into(),
+            messages: vec![json!({ "role": "system", "content": "S" }), json!({ "role": "user", "content": "U" })],
+            think,
+            max_tokens: 100,
+        }
+    }
+
+    /// Answers one connection per reply and returns the requests it received.
+    fn serve(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    data.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    let Some((head, rest)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if n == 0 || rest.len() >= length {
+                        break;
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&data).to_string());
+                write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            seen
+        });
+        (url, handle)
+    }
+
+    fn run(request: &ChatRequest) -> Result<(Answer, String), String> {
+        let mut pieces = String::new();
+        let answer = tauri::async_runtime::block_on(stream_chat(request, &AtomicBool::new(false), |text, _| pieces.push_str(text)))?;
+        Ok((answer, pieces))
+    }
+
+    #[test]
+    fn reads_a_chat_completions_stream() {
+        let (url, server) = serve(vec![(
+            200,
+            ": keep-alive\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"хм\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"При\"}}],\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"вет\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n",
+        )]);
+        let (answer, pieces) = run(&request(Provider::DeepSeek, &url, true)).unwrap();
+        assert_eq!((answer.content.as_str(), pieces.as_str()), ("Привет", "Привет"));
+        assert_eq!((answer.reasoning_chars, answer.input_tokens, answer.output_tokens), (2, Some(7), Some(3)));
+        let sent = server.join().unwrap().remove(0);
+        assert!(sent.starts_with("POST /chat/completions "));
+        assert!(sent.to_lowercase().contains("authorization: bearer sk-secret"));
+    }
+
+    #[test]
+    fn reads_a_claude_stream() {
+        let (url, server) = serve(vec![(
+            200,
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Да\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\ndata: {\"type\":\"message_stop\"}",
+        )]);
+        let (answer, _) = run(&request(Provider::Anthropic, &url, false)).unwrap();
+        assert_eq!((answer.content.as_str(), answer.input_tokens, answer.output_tokens), ("Да", Some(11), Some(5)));
+        let sent = server.join().unwrap().remove(0);
+        assert!(sent.starts_with("POST /messages "));
+        assert!(sent.to_lowercase().contains("anthropic-version: 2026-10-21"));
+    }
+
+    #[test]
+    fn repeats_without_tuning_fields_when_they_are_refused() {
+        let (url, server) = serve(vec![
+            (400, "{\"error\":{\"message\":\"Unknown parameter\"}}"),
+            (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"),
+        ]);
+        assert_eq!(run(&request(Provider::OpenAi, &url, true)).unwrap().0.content, "ok");
+        let sent = server.join().unwrap();
+        assert!(sent[0].contains("reasoning_effort") && !sent[1].contains("reasoning_effort"));
+    }
+
+    #[test]
+    fn reports_errors_in_the_middle_of_a_stream_and_empty_answers() {
+        let (url, _server) = serve(vec![(200, "data: {\"error\":{\"code\":402,\"message\":\"No credits\"},\"choices\":[]}\n\n")]);
+        assert_eq!(run(&request(Provider::OpenRouter, &url, false)).unwrap_err(), "billing|402: No credits");
+        let (url, _server) = serve(vec![(200, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n")]);
+        assert_eq!(run(&request(Provider::OpenRouter, &url, false)).unwrap_err(), "too_long|");
+    }
+
+    #[test]
+    fn cancelling_does_not_wait_for_a_silent_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let later = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            later.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let answer = tauri::async_runtime::block_on(stream_chat(&request(Provider::Custom, &url, false), &cancel, |_, _| {})).unwrap();
+        assert!(answer.cancelled && started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn sorts_errors_and_hides_the_key() {
+        let echoed = "{\"error\":{\"message\":\"Your api key: sk-secret is invalid\"}}";
+        assert_eq!(api_error(401, echoed, Some("sk-secret")), "auth|401: Your api key: … is invalid");
+        let kind = |status, body: &str| api_error(status, body, None).split('|').next().unwrap().to_string();
+        assert_eq!(kind(429, "{\"error\":{\"code\":\"credit_balance_exhausted\"}}"), "billing");
+        assert_eq!(kind(429, "{\"error\":{\"type\":\"insufficient_quota\"}}"), "billing");
+        assert_eq!(kind(429, "{\"error\":{\"code\":\"rate_limit_exceeded\"}}"), "rate");
+        assert_eq!(kind(404, "{\"error\":\"model not found\"}"), "not_found");
+        assert_eq!(kind(529, "busy"), "server");
+    }
+
+    #[test]
+    fn builds_each_providers_body() {
+        let body = chat_body(&request(Provider::Anthropic, "", true), true);
+        assert_eq!(body["system"], "S");
+        assert_eq!(body["messages"], json!([{ "role": "user", "content": "U" }]));
+        assert_eq!(body["output_config"]["effort"], "high");
+        let mut old = request(Provider::Anthropic, "", false);
+        old.model = "claude-haiku-4-5".into();
+        assert!(chat_body(&old, true)["output_config"].is_null());
+
+        assert_eq!(chat_body(&request(Provider::OpenAi, "", false), true)["max_completion_tokens"], 100);
+        assert_eq!(chat_body(&request(Provider::OpenRouter, "", false), true)["reasoning"]["effort"], "low");
+        assert_eq!(chat_body(&request(Provider::DeepSeek, "", false), true)["thinking"]["type"], "disabled");
+        assert!(chat_body(&request(Provider::Custom, "", false), true)["reasoning_effort"].is_null());
+    }
+
+    #[test]
+    fn plain_http_is_only_for_local_servers() {
+        assert_eq!(custom_base_url(" http://localhost:11434/v1/ ").unwrap(), "http://localhost:11434/v1");
+        assert_eq!(custom_base_url("http://192.168.1.5:1234/v1/chat/completions").unwrap(), "http://192.168.1.5:1234/v1");
+        assert!(custom_base_url("https://example.com/v1").is_ok());
+        assert!(custom_base_url("http://example.com/v1").unwrap_err().starts_with("insecure_url|"));
+        assert!(custom_base_url("http://8.8.8.8/v1").unwrap_err().starts_with("insecure_url|"));
+        assert!(custom_base_url("ftp://localhost").unwrap_err().starts_with("bad_url|"));
+        assert!(custom_base_url("").unwrap_err().starts_with("no_url|"));
+    }
+
+    #[test]
+    fn keeps_only_chat_models() {
+        let list = json!({ "data": [
+            { "id": "b/chat", "name": "B", "pricing": { "prompt": "0.0000001", "completion": "0.0000005" }, "architecture": { "output_modalities": ["text"] } },
+            { "id": "b/chat:batch", "architecture": { "output_modalities": ["text"] } },
+            { "id": "a/draw", "architecture": { "output_modalities": ["image", "text"] } },
+        ] });
+        let models = chat_models(Provider::OpenRouter, &list);
+        assert_eq!(models.len(), 1);
+        assert!((models[0]["outputPrice"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        let openai = json!({ "data": [{ "id": "gpt-6-luna" }, { "id": "text-embedding-3-small" }, { "id": "gpt-audio" }] });
+        assert_eq!(chat_models(Provider::OpenAi, &openai).len(), 1);
+    }
+
+    #[test]
+    fn local_cleanup_touches_only_our_files() {
+        let root = std::env::temp_dir().join(format!("setsuna-ai-{}", std::process::id()));
+        let picked = root.join("picked");
+        fs::create_dir_all(root.join("runtime/b1")).unwrap();
+        fs::create_dir_all(&picked).unwrap();
+        fs::write(root.join("runtime/b1/llama-server.exe"), "1234").unwrap();
+        fs::write(root.join("history.json"), "{}").unwrap();
+        fs::write(picked.join("gemma-4-E4B-it-Q4_K_M.gguf"), "12").unwrap();
+        fs::write(picked.join("someone-elses.gguf"), "123456").unwrap();
+        fs::write(root.join("config.json"), json!({ "modelsDir": picked }).to_string()).unwrap();
+        let found = local_leftovers(&root);
+        assert_eq!(found, vec![picked.join("gemma-4-E4B-it-Q4_K_M.gguf"), root.join("runtime")]);
+        assert_eq!(found.iter().map(|p| size_of(p)).sum::<u64>(), 6);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

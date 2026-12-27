@@ -15,6 +15,8 @@ use zip::ZipArchive;
 const MAX_PLAIN_DICTIONARY_BYTES: u64 = MAX_STREAM_DICTIONARY_BYTES;
 const MAX_STREAM_DICTIONARY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const STREAM_JSON_THRESHOLD_BYTES: u64 = if cfg!(target_os = "android") { 1024 * 1024 } else { 32 * 1024 * 1024 };
+const MAX_SINGLE_DEFINITION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JSONL_SNIFF_LINE_BYTES: u64 = 2 * 1024 * 1024;
 static DICTIONARY_IMPORT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static RECENT_DICTIONARY_IMPORT: OnceLock<Mutex<Option<(Vec<String>, Instant)>>> = OnceLock::new();
 
@@ -929,51 +931,10 @@ fn import_yomitan_zip(
     // A revision may have a different title (for example `JMdict [2026-07-31]`)
     // while keeping the same update source. Remove the previous revision inside
     // this transaction before importing the replacement.
-    let source_key = if !metadata.download_url.trim().is_empty() {
-        metadata.download_url.trim()
-    } else {
-        metadata.index_url.trim()
-    };
-    if !source_key.is_empty() {
-        let mut stale_stmt = tx
-            .prepare(
-                "SELECT title FROM dictionary_meta
-                 WHERE title != ?1 AND is_updatable = 1
-                   AND (download_url = ?2 OR (download_url = '' AND index_url = ?2))",
-            )
-            .map_err(|e| format!("Failed to inspect previous dictionary revision: {e}"))?;
-        let stale_titles = stale_stmt
-            .query_map(params![&dict_name, source_key], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|e| format!("Failed to read previous dictionary revision: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to collect previous dictionary revision: {e}"))?;
-        drop(stale_stmt);
-        for stale_title in stale_titles {
-            for table in ["entries", "frequencies", "pitches", "pronunciations"] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE dict_name = ?1"),
-                    params![&stale_title],
-                )
-                .map_err(|e| format!("Failed to replace previous dictionary: {e}"))?;
-            }
-            tx.execute(
-                "DELETE FROM dictionary_meta WHERE title = ?1",
-                params![&stale_title],
-            )
-            .map_err(|e| format!("Failed to replace previous dictionary metadata: {e}"))?;
-        }
-    }
+    remove_stale_dictionary_revisions(&tx, &metadata)?;
 
     // Re-imports and updates replace the prior revision atomically.
-    for table in ["entries", "frequencies", "pitches", "pronunciations"] {
-        tx.execute(
-            &format!("DELETE FROM {} WHERE dict_name = ?1", table),
-            params![&dict_name],
-        )
-        .map_err(|e| format!("Failed to replace existing dictionary: {}", e))?;
-    }
+    delete_dictionary_data_rows(&tx, &dict_name)?;
 
     for i in 0..total_files {
         emit_progress(
@@ -1035,6 +996,64 @@ fn import_yomitan_zip(
         words_added,
         "Saving dictionary...",
     );
+    upsert_dictionary_meta(&tx, &metadata)?;
+    commit_import_transaction(tx)?;
+    Ok(words_added)
+}
+
+fn delete_dictionary_data_rows(tx: &Transaction<'_>, dict_name: &str) -> Result<(), String> {
+    for table in ["entries", "frequencies", "pitches", "pronunciations"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE dict_name = ?1"),
+            params![dict_name],
+        )
+        .map_err(|e| format!("Failed to replace existing dictionary: {e}"))?;
+    }
+    Ok(())
+}
+
+fn remove_stale_dictionary_revisions(
+    tx: &Transaction<'_>,
+    metadata: &YomitanDictionaryMetadata,
+) -> Result<(), String> {
+    let source_key = if !metadata.download_url.trim().is_empty() {
+        metadata.download_url.trim()
+    } else {
+        metadata.index_url.trim()
+    };
+    if source_key.is_empty() {
+        return Ok(());
+    }
+    let mut stale_stmt = tx
+        .prepare(
+            "SELECT title FROM dictionary_meta
+             WHERE title != ?1 AND is_updatable = 1
+               AND (download_url = ?2 OR (download_url = '' AND index_url = ?2))",
+        )
+        .map_err(|e| format!("Failed to inspect previous dictionary revision: {e}"))?;
+    let stale_titles = stale_stmt
+        .query_map(params![&metadata.title, source_key], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| format!("Failed to read previous dictionary revision: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to collect previous dictionary revision: {e}"))?;
+    drop(stale_stmt);
+    for stale_title in stale_titles {
+        delete_dictionary_data_rows(tx, &stale_title)?;
+        tx.execute(
+            "DELETE FROM dictionary_meta WHERE title = ?1",
+            params![&stale_title],
+        )
+        .map_err(|e| format!("Failed to replace previous dictionary metadata: {e}"))?;
+    }
+    Ok(())
+}
+
+fn upsert_dictionary_meta(
+    tx: &Transaction<'_>,
+    metadata: &YomitanDictionaryMetadata,
+) -> Result<(), String> {
     tx.execute(
         "INSERT INTO dictionary_meta (title, revision, format, index_url, download_url, is_updatable, imported_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1054,7 +1073,774 @@ fn import_yomitan_zip(
                 .as_millis() as i64,
         ],
     )
-    .map_err(|e| format!("Failed to save dictionary metadata: {}", e))?;
+    .map_err(|e| format!("Failed to save dictionary metadata: {e}"))?;
+    Ok(())
+}
+
+fn read_json_prefix(path: &str, max_bytes: usize) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed to open JSON dictionary: {e}"))?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| format!("Failed to read JSON dictionary: {e}"))?;
+    buf.truncate(n);
+    Ok(String::from_utf8_lossy(&buf)
+        .trim_start_matches('\u{feff}')
+        .to_string())
+}
+
+fn is_yomitan_dexie_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Some(idx) = trimmed.find("\"formatName\"") else {
+        return false;
+    };
+    let rest = trimmed[idx + "\"formatName\"".len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    rest.trim_start().starts_with("\"dexie\"")
+}
+
+fn looks_like_yomitan_dexie_json(path: &str) -> Result<bool, String> {
+    Ok(is_yomitan_dexie_prefix(&read_json_prefix(path, 4096)?))
+}
+
+fn looks_like_yomitan_settings_json(path: &str) -> Result<bool, String> {
+    let prefix = read_json_prefix(path, 4096)?;
+    let trimmed = prefix.trim_start();
+    Ok(trimmed.starts_with('{')
+        && trimmed.contains("\"profileCurrent\"")
+        && trimmed.contains("\"profiles\""))
+}
+
+fn unwrap_dexie_value(row: &Value) -> &Value {
+    match row.get("$") {
+        Some(Value::Array(arr)) if arr.len() >= 2 => &arr[1],
+        _ => row,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DexieTermInner {
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default)]
+    reading: Option<String>,
+    #[serde(default, rename = "definitionTags")]
+    definition_tags: Option<String>,
+    #[serde(default, rename = "termTags")]
+    term_tags: Option<String>,
+    #[serde(default)]
+    rules: Option<String>,
+    #[serde(default)]
+    score: Option<f64>,
+    #[serde(default)]
+    glossary: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    dictionary: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct DexieTermRow {
+    #[serde(default, rename = "$")]
+    wrapped: Option<(serde::de::IgnoredAny, DexieTermInner)>,
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default)]
+    reading: Option<String>,
+    #[serde(default, rename = "definitionTags")]
+    definition_tags: Option<String>,
+    #[serde(default, rename = "termTags")]
+    term_tags: Option<String>,
+    #[serde(default)]
+    rules: Option<String>,
+    #[serde(default)]
+    score: Option<f64>,
+    #[serde(default)]
+    glossary: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    dictionary: Option<String>,
+}
+
+impl DexieTermRow {
+    fn into_inner(self) -> DexieTermInner {
+        if let Some((_, inner)) = self.wrapped {
+            inner
+        } else {
+            DexieTermInner {
+                expression: self.expression,
+                reading: self.reading,
+                definition_tags: self.definition_tags,
+                term_tags: self.term_tags,
+                rules: self.rules,
+                score: self.score,
+                glossary: self.glossary,
+                dictionary: self.dictionary,
+            }
+        }
+    }
+}
+
+fn import_yomitan_dexie_json(
+    app: &tauri::AppHandle,
+    db: &mut rusqlite::Connection,
+    path: &str,
+) -> Result<usize, String> {
+    let fallback_name = Path::new(path)
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Yomitan JSON".to_string());
+    let file_size = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to read Yomitan JSON: {e}"))?
+        .len()
+        .max(1);
+    let file = File::open(path).map_err(|e| format!("Failed to open Yomitan JSON: {e}"))?;
+    emit_progress(
+        app,
+        &fallback_name,
+        1,
+        0,
+        1,
+        0,
+        "Waiting for dictionary database...",
+    );
+
+    let done_bytes = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let reader = CountingReader {
+        inner: file,
+        count: done_bytes.clone(),
+    };
+    let result = import_yomitan_dexie_reader(
+        db,
+        reader,
+        &fallback_name,
+        |dict_label, total_dicts, current_table, total_tables, words_added, status| {
+            let percent = if status == "Saving dictionary..." {
+                99.0
+            } else {
+                (done_bytes.get() as f64 / file_size as f64 * 100.0).min(99.0)
+            };
+            IMPORT_PERCENT.with(|cell| cell.set(Some(percent)));
+            emit_progress(
+                app,
+                dict_label,
+                total_dicts,
+                current_table,
+                total_tables,
+                words_added,
+                status,
+            );
+        },
+    )?;
+    Ok(result)
+}
+
+/// Streams a Yomitan IndexedDB (Dexie) export JSON directly into SQLite with
+/// constant memory usage: large `media`/`tagMeta` tables are skipped via
+/// `IgnoredAny` and term `glossary` blobs stay unparsed (`RawValue`).
+fn import_yomitan_dexie_reader<R, F>(
+    db: &mut rusqlite::Connection,
+    reader: R,
+    fallback_label: &str,
+    mut on_progress: F,
+) -> Result<usize, String>
+where
+    R: Read,
+    F: FnMut(&str, usize, usize, usize, usize, &str),
+{
+    let mut buffered = BufReader::with_capacity(1 << 20, reader);
+    if buffered
+        .fill_buf()
+        .map_err(|e| format!("Failed to read Yomitan JSON: {e}"))?
+        .starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        buffered.consume(3);
+    }
+
+    let tx = begin_import_transaction(db)?;
+
+    struct DexieImportState<'tx, 'db, F> {
+        tx: &'tx Transaction<'db>,
+        cleared_dicts: std::collections::HashSet<String>,
+        dict_titles: Vec<String>,
+        total_tables: usize,
+        current_table: usize,
+        words_added: usize,
+        items_seen: usize,
+        last_dict_label: String,
+        last_emit: Instant,
+        on_progress: F,
+    }
+
+    impl<'tx, 'db, F> DexieImportState<'tx, 'db, F>
+    where
+        F: FnMut(&str, usize, usize, usize, usize, &str),
+    {
+        fn ensure_dict_cleared(&mut self, dict_name: &str) -> Result<(), String> {
+            if self.cleared_dicts.insert(dict_name.to_string()) {
+                delete_dictionary_data_rows(self.tx, dict_name)?;
+            }
+            Ok(())
+        }
+
+        fn maybe_report(&mut self, dict_label: &str, step_mask: usize, force: bool) {
+            if !dict_label.is_empty() && self.last_dict_label != dict_label {
+                self.last_dict_label.clear();
+                self.last_dict_label.push_str(dict_label);
+            }
+            if force
+                || (self.items_seen % step_mask == 0
+                    && self.last_emit.elapsed() >= Duration::from_millis(250))
+            {
+                self.last_emit = Instant::now();
+                (self.on_progress)(
+                    &self.last_dict_label,
+                    self.dict_titles.len().max(1),
+                    self.current_table,
+                    self.total_tables.max(self.current_table).max(1),
+                    self.words_added,
+                    "Streaming Yomitan JSON...",
+                );
+            }
+        }
+    }
+
+    struct DexieRowsSeed<'a, 'tx, 'db, F> {
+        table_name: &'a str,
+        state: &'a mut DexieImportState<'tx, 'db, F>,
+    }
+
+    impl<'de, 'a, 'tx, 'db, F> DeserializeSeed<'de> for DexieRowsSeed<'a, 'tx, 'db, F>
+    where
+        F: FnMut(&str, usize, usize, usize, usize, &str),
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RowsVisitor<'a, 'tx, 'db, F> {
+                table_name: &'a str,
+                state: &'a mut DexieImportState<'tx, 'db, F>,
+            }
+
+            impl<'de, 'a, 'tx, 'db, F> serde::de::Visitor<'de> for RowsVisitor<'a, 'tx, 'db, F>
+            where
+                F: FnMut(&str, usize, usize, usize, usize, &str),
+            {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a Dexie table rows array")
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    match self.table_name {
+                        "dictionaries" => {
+                            while let Some(row) = seq.next_element::<Value>()? {
+                                let item = unwrap_dexie_value(&row);
+                                let Some(title) = item
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                else {
+                                    continue;
+                                };
+                                let revision = item
+                                    .get("revision")
+                                    .map(|value| {
+                                        value
+                                            .as_str()
+                                            .map(str::to_string)
+                                            .or_else(|| value.as_i64().map(|n| n.to_string()))
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or_default();
+                                let metadata = YomitanDictionaryMetadata {
+                                    title: title.to_string(),
+                                    revision,
+                                    format: item
+                                        .get("format")
+                                        .or_else(|| item.get("version"))
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(0),
+                                    index_url: item
+                                        .get("indexUrl")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    download_url: item
+                                        .get("downloadUrl")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    is_updatable: item
+                                        .get("isUpdatable")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                };
+                                remove_stale_dictionary_revisions(self.state.tx, &metadata)
+                                    .map_err(serde::de::Error::custom)?;
+                                self.state
+                                    .ensure_dict_cleared(&metadata.title)
+                                    .map_err(serde::de::Error::custom)?;
+                                upsert_dictionary_meta(self.state.tx, &metadata)
+                                    .map_err(serde::de::Error::custom)?;
+                                self.state.dict_titles.push(metadata.title);
+                            }
+                        }
+                        "terms" => {
+                            while let Some(row) = seq.next_element::<DexieTermRow>()? {
+                                self.state.items_seen += 1;
+                                let inner = row.into_inner();
+                                let dict_name =
+                                    inner.dictionary.as_deref().unwrap_or("").trim();
+                                if dict_name.is_empty() {
+                                    continue;
+                                }
+                                self.state
+                                    .ensure_dict_cleared(dict_name)
+                                    .map_err(serde::de::Error::custom)?;
+                                let term = inner.expression.as_deref().unwrap_or("");
+                                if !term.trim().is_empty() {
+                                    let reading = inner.reading.as_deref().unwrap_or("");
+                                    let def_tags =
+                                        inner.definition_tags.as_deref().unwrap_or("");
+                                    let term_tags = inner.term_tags.as_deref().unwrap_or("");
+                                    let tags = if def_tags.is_empty() {
+                                        term_tags.trim().to_string()
+                                    } else if term_tags.is_empty() {
+                                        def_tags.trim().to_string()
+                                    } else {
+                                        format!("{def_tags} {term_tags}").trim().to_string()
+                                    };
+                                    let rules = inner.rules.as_deref();
+                                    let score = inner.score.map(|v| v as i64).unwrap_or(0);
+                                    let definition = inner
+                                        .glossary
+                                        .as_deref()
+                                        .map(|raw| raw.get())
+                                        .unwrap_or("[]");
+                                    let result = self.state.tx
+                                        .prepare_cached("INSERT INTO entries (term, reading, definition, dict_name, tags, lookup_rules, score) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+                                        .and_then(|mut statement| {
+                                            statement.execute(params![
+                                                term, reading, definition, dict_name, tags, rules, score
+                                            ])
+                                        });
+                                    if let Err(error) = result {
+                                        remember_import_database_error(error.to_string());
+                                        return Err(serde::de::Error::custom(format!(
+                                            "Database write error: {error}"
+                                        )));
+                                    }
+                                    self.state.words_added += 1;
+                                }
+                                self.state.maybe_report(dict_name, 2048, false);
+                            }
+                        }
+                        "kanji" => {
+                            while let Some(row) = seq.next_element::<Value>()? {
+                                self.state.items_seen += 1;
+                                let item = unwrap_dexie_value(&row);
+                                let dict_name = item
+                                    .get("dictionary")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                if dict_name.is_empty() {
+                                    continue;
+                                }
+                                self.state
+                                    .ensure_dict_cleared(dict_name)
+                                    .map_err(serde::de::Error::custom)?;
+                                let term =
+                                    item.get("character").and_then(Value::as_str).unwrap_or("");
+                                if !term.trim().is_empty() {
+                                    let onyomi =
+                                        item.get("onyomi").and_then(Value::as_str).unwrap_or("");
+                                    let kunyomi =
+                                        item.get("kunyomi").and_then(Value::as_str).unwrap_or("");
+                                    let tags =
+                                        item.get("tags").and_then(Value::as_str).unwrap_or("");
+                                    let definition = item
+                                        .get("meanings")
+                                        .or_else(|| item.get("glossary"))
+                                        .map(|value| value.to_string())
+                                        .unwrap_or_else(|| "[]".to_string());
+                                    let reading = format!("{onyomi} {kunyomi}").trim().to_string();
+                                    insert_entry(
+                                        self.state.tx,
+                                        term,
+                                        &reading,
+                                        &definition,
+                                        dict_name,
+                                        tags,
+                                    );
+                                    self.state.words_added += 1;
+                                }
+                                self.state.maybe_report(dict_name, 1024, false);
+                            }
+                        }
+                        "termMeta" | "kanjiMeta" => {
+                            while let Some(row) = seq.next_element::<Value>()? {
+                                self.state.items_seen += 1;
+                                let item = unwrap_dexie_value(&row);
+                                let dict_name = item
+                                    .get("dictionary")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                if dict_name.is_empty() {
+                                    continue;
+                                }
+                                self.state
+                                    .ensure_dict_cleared(dict_name)
+                                    .map_err(serde::de::Error::custom)?;
+                                let term = item
+                                    .get("expression")
+                                    .or_else(|| item.get("character"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let mode = item.get("mode").and_then(Value::as_str).unwrap_or("");
+                                let data_obj = item.get("data");
+                                match mode {
+                                    "freq" => insert_frequency_from_value(
+                                        self.state.tx,
+                                        term,
+                                        data_obj,
+                                        dict_name,
+                                        &mut self.state.words_added,
+                                    ),
+                                    "pitch" => insert_pitch_from_value(
+                                        self.state.tx,
+                                        term,
+                                        data_obj,
+                                        dict_name,
+                                        &mut self.state.words_added,
+                                    ),
+                                    "ipa" => insert_pronunciation_from_value(
+                                        self.state.tx,
+                                        term,
+                                        data_obj,
+                                        dict_name,
+                                        &mut self.state.words_added,
+                                    ),
+                                    _ => {}
+                                }
+                                self.state.maybe_report(dict_name, 2048, false);
+                            }
+                        }
+                        _ => {
+                            // `media`, `tagMeta`, etc.: stream past without allocating.
+                            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                                self.state.items_seen += 1;
+                                self.state.maybe_report("", 32, false);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_seq(RowsVisitor {
+                table_name: self.table_name,
+                state: self.state,
+            })
+        }
+    }
+
+    struct DexieTableSeed<'a, 'tx, 'db, F> {
+        state: &'a mut DexieImportState<'tx, 'db, F>,
+    }
+
+    impl<'de, 'a, 'tx, 'db, F> DeserializeSeed<'de> for DexieTableSeed<'a, 'tx, 'db, F>
+    where
+        F: FnMut(&str, usize, usize, usize, usize, &str),
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct TableVisitor<'a, 'tx, 'db, F> {
+                state: &'a mut DexieImportState<'tx, 'db, F>,
+            }
+
+            impl<'de, 'a, 'tx, 'db, F> serde::de::Visitor<'de> for TableVisitor<'a, 'tx, 'db, F>
+            where
+                F: FnMut(&str, usize, usize, usize, usize, &str),
+            {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a Dexie table object")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut table_name: Option<String> = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "tableName" => {
+                                table_name = Some(map.next_value::<String>()?);
+                            }
+                            "rows" => {
+                                let Some(name) = table_name.as_deref() else {
+                                    return Err(serde::de::Error::custom(
+                                        "Invalid Yomitan (Dexie) export: rows appeared before tableName",
+                                    ));
+                                };
+                                self.state.current_table += 1;
+                                self.state.maybe_report("", 1, true);
+                                map.next_value_seed(DexieRowsSeed {
+                                    table_name: name,
+                                    state: self.state,
+                                })?;
+                            }
+                            _ => {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_map(TableVisitor { state: self.state })
+        }
+    }
+
+    struct DexieTablesSeed<'a, 'tx, 'db, F> {
+        state: &'a mut DexieImportState<'tx, 'db, F>,
+    }
+
+    impl<'de, 'a, 'tx, 'db, F> DeserializeSeed<'de> for DexieTablesSeed<'a, 'tx, 'db, F>
+    where
+        F: FnMut(&str, usize, usize, usize, usize, &str),
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct TablesVisitor<'a, 'tx, 'db, F> {
+                state: &'a mut DexieImportState<'tx, 'db, F>,
+            }
+
+            impl<'de, 'a, 'tx, 'db, F> serde::de::Visitor<'de> for TablesVisitor<'a, 'tx, 'db, F>
+            where
+                F: FnMut(&str, usize, usize, usize, usize, &str),
+            {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a Dexie tables array")
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    while seq
+                        .next_element_seed(DexieTableSeed { state: self.state })?
+                        .is_some()
+                    {}
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_seq(TablesVisitor { state: self.state })
+        }
+    }
+
+    struct DexieDatabaseSeed<'a, 'tx, 'db, F> {
+        state: &'a mut DexieImportState<'tx, 'db, F>,
+    }
+
+    impl<'de, 'a, 'tx, 'db, F> DeserializeSeed<'de> for DexieDatabaseSeed<'a, 'tx, 'db, F>
+    where
+        F: FnMut(&str, usize, usize, usize, usize, &str),
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct DatabaseVisitor<'a, 'tx, 'db, F> {
+                state: &'a mut DexieImportState<'tx, 'db, F>,
+            }
+
+            impl<'de, 'a, 'tx, 'db, F> serde::de::Visitor<'de> for DatabaseVisitor<'a, 'tx, 'db, F>
+            where
+                F: FnMut(&str, usize, usize, usize, usize, &str),
+            {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a Dexie database object")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut saw_data = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "tables" => {
+                                let tables = map.next_value::<Vec<serde::de::IgnoredAny>>()?;
+                                self.state.total_tables = tables.len();
+                            }
+                            "data" => {
+                                saw_data = true;
+                                map.next_value_seed(DexieTablesSeed { state: self.state })?;
+                            }
+                            _ => {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    if !saw_data {
+                        return Err(serde::de::Error::custom(
+                            "Invalid Yomitan (Dexie) export: missing data tables",
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_map(DatabaseVisitor { state: self.state })
+        }
+    }
+
+    struct DexieRootSeed<'a, 'tx, 'db, F> {
+        state: &'a mut DexieImportState<'tx, 'db, F>,
+    }
+
+    impl<'de, 'a, 'tx, 'db, F> DeserializeSeed<'de> for DexieRootSeed<'a, 'tx, 'db, F>
+    where
+        F: FnMut(&str, usize, usize, usize, usize, &str),
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RootVisitor<'a, 'tx, 'db, F> {
+                state: &'a mut DexieImportState<'tx, 'db, F>,
+            }
+
+            impl<'de, 'a, 'tx, 'db, F> serde::de::Visitor<'de> for RootVisitor<'a, 'tx, 'db, F>
+            where
+                F: FnMut(&str, usize, usize, usize, usize, &str),
+            {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a Yomitan Dexie export object")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut saw_dexie = false;
+                    let mut saw_data = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "formatName" => {
+                                let name = map.next_value::<String>()?;
+                                if name != "dexie" {
+                                    return Err(serde::de::Error::custom(
+                                        "File is not a Yomitan (Dexie) database export",
+                                    ));
+                                }
+                                saw_dexie = true;
+                            }
+                            "data" => {
+                                saw_data = true;
+                                map.next_value_seed(DexieDatabaseSeed { state: self.state })?;
+                            }
+                            _ => {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    if !saw_dexie || !saw_data {
+                        return Err(serde::de::Error::custom(
+                            "Invalid Yomitan (Dexie) export structure",
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_map(RootVisitor { state: self.state })
+        }
+    }
+
+    let mut state = DexieImportState {
+        tx: &tx,
+        cleared_dicts: std::collections::HashSet::new(),
+        dict_titles: Vec::new(),
+        total_tables: 0,
+        current_table: 0,
+        words_added: 0,
+        items_seen: 0,
+        last_dict_label: fallback_label.to_string(),
+        last_emit: Instant::now() - Duration::from_secs(1),
+        on_progress: &mut on_progress,
+    };
+
+    let mut deserializer = serde_json::Deserializer::from_reader(buffered);
+    DexieRootSeed { state: &mut state }
+        .deserialize(&mut deserializer)
+        .map_err(|e| format!("Failed to import Yomitan database JSON: {e}"))?;
+    deserializer
+        .end()
+        .map_err(|e| format!("Invalid trailing data in Yomitan database JSON: {e}"))?;
+
+    let words_added = state.words_added;
+    let total_dicts = state.dict_titles.len().max(1);
+    let total_tables = state.total_tables.max(state.current_table).max(1);
+    let save_label = match state.dict_titles.as_slice() {
+        [] => fallback_label.to_string(),
+        [single] => single.clone(),
+        [first, second] => format!("{first}, {second}"),
+        [first, second, rest @ ..] => format!("{first}, {second} (+{})", rest.len()),
+    };
+    let had_dicts = !state.dict_titles.is_empty();
+    drop(state);
+
+    if words_added == 0 && !had_dicts {
+        return Err(
+            "Yomitan database export did not contain any dictionaries or entries.".to_string(),
+        );
+    }
+
+    on_progress(
+        &save_label,
+        total_dicts,
+        total_tables,
+        total_tables,
+        words_added,
+        "Saving dictionary...",
+    );
     commit_import_transaction(tx)?;
     Ok(words_added)
 }
@@ -1070,6 +1856,14 @@ fn import_simple_json_dictionary(
         .unwrap_or_default();
     if is_yomitan_bank_file(&file_name) {
         return import_yomitan_bank_json_file(app, db, path, &file_name);
+    }
+
+    if looks_like_yomitan_dexie_json(path)? {
+        return import_yomitan_dexie_json(app, db, path);
+    }
+
+    if looks_like_yomitan_settings_json(path)? {
+        return Err("This is a Yomitan settings file (yomitan-settings.json), not a dictionary export. Select yomitan-dictionaries-*.json or dictionary .zip files.".to_string());
     }
 
     if looks_like_jsonl_file(path)? {
@@ -1229,6 +2023,8 @@ fn import_streaming_json_dictionary(
                     };
                     if term.trim().is_empty() || definition.trim().is_empty() {
                         false
+                    } else if definition.len() > MAX_SINGLE_DEFINITION_BYTES {
+                        return Err("Unsupported JSON dictionary structure (entry is too large). Use Yomitan ZIP, Yomitan backup JSON (yomitan-dictionaries-*.json), Kaikki JSONL, or a standard dictionary JSON.".to_string());
                     } else {
                         insert_entry(&tx, &term, "", &definition, &dict_name, "en");
                         true
@@ -1588,7 +2384,7 @@ fn import_dictd_bytes(
 
 fn looks_like_jsonl_file(path: &str) -> Result<bool, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open JSON dictionary: {}", e))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(MAX_JSONL_SNIFF_LINE_BYTES));
     let mut first = String::new();
     let mut second = String::new();
     while first.trim().is_empty()
@@ -1597,13 +2393,17 @@ fn looks_like_jsonl_file(path: &str) -> Result<bool, String> {
             .map_err(|e| format!("Failed to read JSON dictionary: {}", e))?
             > 0
     {}
+    // If line 1 hit the sniff cap without a newline, it's a large single-line JSON file, not JSONL.
+    if !first.ends_with('\n') && !first.ends_with('\r') {
+        return Ok(false);
+    }
     while second.trim().is_empty()
         && reader
             .read_line(&mut second)
             .map_err(|e| format!("Failed to read JSON dictionary: {}", e))?
             > 0
     {}
-    let first = first.trim();
+    let first = first.trim().trim_start_matches('\u{feff}');
     let second = second.trim();
     if first.is_empty() || second.is_empty() {
         return Ok(false);
@@ -3298,5 +4098,326 @@ mod tests {
         assert!(repair_schema(&mut db, &mut |_, _| steps += 1).unwrap());
         assert_eq!(steps, 0);
         assert!(crate::core::database::schema_is_current(&db));
+    }
+
+    #[test]
+    fn yomitan_dexie_prefix_detection_handles_bom_and_whitespace() {
+        assert!(is_yomitan_dexie_prefix(
+            r#"{"formatName":"dexie","formatVersion":1,"data":{}}"#
+        ));
+        assert!(is_yomitan_dexie_prefix(
+            "  {\n  \"formatName\" : \"dexie\",\n  \"formatVersion\": 1\n}"
+        ));
+        assert!(!is_yomitan_dexie_prefix(r#"{"title":"Normal Dict","entries":[]}"#));
+        assert!(!is_yomitan_dexie_prefix(r#"[{"term":"foo","definition":"bar"}]"#));
+        assert!(!is_yomitan_dexie_prefix(r#"{"formatName":"other"}"#));
+    }
+
+    #[test]
+    fn yomitan_dexie_json_streams_all_tables_and_replaces_existing_dicts() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::core::database::ensure_canonical_schema(&mut db).unwrap();
+        // Seed an unrelated dictionary (must survive), an older revision sharing downloadUrl
+        // (must be replaced), and stale rows for the same dictionary title (must be replaced).
+        db.execute_batch(
+            r#"
+            INSERT INTO entries(term, reading, definition, dict_name, tags)
+                VALUES ('keep', '', '["ok"]', 'Unrelated Dict', '');
+            INSERT INTO entries(term, reading, definition, dict_name, tags)
+                VALUES ('old-rev', '', '["stale"]', 'JMdict [2026-01-01]', '');
+            INSERT INTO dictionary_meta(title, revision, format, index_url, download_url, is_updatable)
+                VALUES ('JMdict [2026-01-01]', '2026-01-01', 3, 'https://example.invalid/index.json', 'https://example.invalid/jmdict.zip', 1);
+            INSERT INTO entries(term, reading, definition, dict_name, tags)
+                VALUES ('dup-before', '', '["old"]', 'JMdict [2026-12-07]', '');
+            "#,
+        )
+        .unwrap();
+
+        let dexie_json = concat!(
+            "\u{feff}",
+            r#"{
+                "formatName": "dexie",
+                "formatVersion": 1,
+                "data": {
+                    "databaseName": "dict",
+                    "databaseVersion": 6,
+                    "tables": [
+                        {"name": "dictionaries", "rowCount": 2},
+                        {"name": "kanji", "rowCount": 1},
+                        {"name": "kanjiMeta", "rowCount": 1},
+                        {"name": "media", "rowCount": 1},
+                        {"name": "tagMeta", "rowCount": 1},
+                        {"name": "termMeta", "rowCount": 3},
+                        {"name": "terms", "rowCount": 3}
+                    ],
+                    "data": [
+                        {
+                            "tableName": "dictionaries",
+                            "inbound": false,
+                            "rows": [
+                                {
+                                    "$": [1, {
+                                        "title": "JMdict [2026-12-07]",
+                                        "revision": "JMdict.2026-12-07",
+                                        "version": 3,
+                                        "isUpdatable": true,
+                                        "indexUrl": "https://example.invalid/index.json",
+                                        "downloadUrl": "https://example.invalid/jmdict.zip"
+                                    }],
+                                    "$types": {"$": {"": "arrayNonindexKeys"}}
+                                },
+                                {
+                                    "$": [2, {
+                                        "title": "KANJIDIC",
+                                        "revision": "2026",
+                                        "version": 3
+                                    }]
+                                }
+                            ]
+                        },
+                        {
+                            "tableName": "kanji",
+                            "inbound": false,
+                            "rows": [
+                                {
+                                    "$": [1, {
+                                        "character": "食",
+                                        "onyomi": "ショク",
+                                        "kunyomi": "た.べる",
+                                        "tags": "jouyou",
+                                        "meanings": ["eat", "food"],
+                                        "dictionary": "KANJIDIC"
+                                    }]
+                                }
+                            ]
+                        },
+                        {
+                            "tableName": "kanjiMeta",
+                            "inbound": false,
+                            "rows": [
+                                {
+                                    "$": [1, {
+                                        "character": "食",
+                                        "mode": "freq",
+                                        "data": 328,
+                                        "dictionary": "KANJIDIC"
+                                    }]
+                                }
+                            ]
+                        },
+                        {
+                            "tableName": "media",
+                            "inbound": true,
+                            "rows": [
+                                {"dictionary": "JMdict [2026-12-07]", "path": "a.avif", "content": "AAAA"}
+                            ]
+                        },
+                        {
+                            "tableName": "tagMeta",
+                            "inbound": false,
+                            "rows": [
+                                {"$": [1, {"name": "v1", "notes": "Ichidan verb", "dictionary": "JMdict [2026-12-07]"}]}
+                            ]
+                        },
+                        {
+                            "tableName": "termMeta",
+                            "inbound": false,
+                            "rows": [
+                                {
+                                    "$": [1, {
+                                        "expression": "食べる",
+                                        "mode": "freq",
+                                        "data": {"reading": "たべる", "frequency": {"value": 150, "displayValue": "150"}},
+                                        "dictionary": "JMdict [2026-12-07]"
+                                    }]
+                                },
+                                {
+                                    "$": [2, {
+                                        "expression": "食べる",
+                                        "mode": "pitch",
+                                        "data": {"reading": "たべる", "pitches": [{"position": 2}]},
+                                        "dictionary": "JMdict [2026-12-07]"
+                                    }]
+                                },
+                                {
+                                    "expression": "食べる",
+                                    "mode": "ipa",
+                                    "data": {"reading": "たべる", "transcriptions": [{"ipa": "tabeɾɯ", "tags": ["jp"]}]},
+                                    "dictionary": "JMdict [2026-12-07]"
+                                }
+                            ]
+                        },
+                        {
+                            "tableName": "terms",
+                            "inbound": true,
+                            "rows": [
+                                {
+                                    "expression": "食べる",
+                                    "reading": "たべる",
+                                    "definitionTags": "v1 vt",
+                                    "rules": "v1",
+                                    "score": 1999800,
+                                    "glossary": [{"type": "structured-content", "content": {"tag": "span", "content": "to eat"}}],
+                                    "sequence": 1358280,
+                                    "termTags": "common",
+                                    "dictionary": "JMdict [2026-12-07]",
+                                    "id": 1,
+                                    "$types": {"glossary": "arrayNonindexKeys"}
+                                },
+                                {
+                                    "$": [2, {
+                                        "expression": "先駆者",
+                                        "reading": "せんくしゃ",
+                                        "definitionTags": null,
+                                        "termTags": "",
+                                        "rules": null,
+                                        "score": -200.5,
+                                        "glossary": ["пионер"],
+                                        "dictionary": "JMdict [2026-12-07]"
+                                    }]
+                                },
+                                {
+                                    "expression": "",
+                                    "reading": "",
+                                    "glossary": [],
+                                    "dictionary": "JMdict [2026-12-07]"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }"#
+        );
+
+        let mut progress_statuses = Vec::new();
+        let added = import_yomitan_dexie_reader(
+            &mut db,
+            Cursor::new(dexie_json.as_bytes()),
+            "yomitan-dictionaries.json",
+            |_label, _dicts, _cur, _tot, _words, status| {
+                progress_statuses.push(status.to_string());
+            },
+        )
+        .unwrap();
+        assert_eq!(added, 7);
+        assert!(progress_statuses.iter().any(|s| s == "Streaming Yomitan JSON..."));
+        assert_eq!(progress_statuses.last().map(String::as_str), Some("Saving dictionary..."));
+
+        // Unrelated dictionary survived; stale revision & old duplicate rows are gone.
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM entries WHERE dict_name = 'Unrelated Dict'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM entries WHERE dict_name = 'JMdict [2026-01-01]'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM entries WHERE term = 'dup-before'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+
+        // End-to-end lookup verifies grammar rules, score, structured-content, freq, pitch, and IPA.
+        let found = crate::dictionary_engine::scan_cursor_in_db(&db, "食べた", 0).unwrap();
+        assert_eq!(found.word, "食べた");
+        let entry = &found.entries[0];
+        assert_eq!(entry.term, "食べる");
+        assert_eq!(entry.reading, "たべる");
+        assert_eq!(entry.tags, "v1 vt common");
+        assert_eq!(entry.score, 1999800);
+        assert!(entry.definition.contains("structured-content"));
+        assert_eq!(entry.frequencies[0].value, 150);
+        assert_eq!(entry.pitches[0].position, 2);
+        assert_eq!(entry.pronunciations[0].ipa, "tabeɾɯ");
+
+        // Kanji and kanji frequency imported too.
+        let (k_reading, k_def): (String, String) = db
+            .query_row(
+                "SELECT reading, definition FROM entries WHERE term = '食' AND dict_name = 'KANJIDIC'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(k_reading, "ショク た.べる");
+        assert_eq!(k_def, r#"["eat","food"]"#);
+        assert_eq!(
+            db.query_row("SELECT value FROM frequencies WHERE term = '食'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            328
+        );
+
+        // Metadata updated for auto-updates.
+        let (rev, url): (String, String) = db
+            .query_row(
+                "SELECT revision, download_url FROM dictionary_meta WHERE title = 'JMdict [2026-12-07]'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rev, "JMdict.2026-12-07");
+        assert_eq!(url, "https://example.invalid/jmdict.zip");
+    }
+
+    #[test]
+    #[ignore = "Manual benchmark against a real multi-GB Yomitan Dexie export via SETSUNA_TEST_DEXIE_JSON"]
+    fn benchmark_real_yomitan_dexie_export() {
+        let json_path = std::env::var("SETSUNA_TEST_DEXIE_JSON")
+            .expect("Set SETSUNA_TEST_DEXIE_JSON to a real yomitan-dictionaries-*.json file");
+        assert!(looks_like_yomitan_dexie_json(&json_path).unwrap());
+
+        let db_path = std::env::temp_dir().join(format!(
+            "setsuna-dexie-bench-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let started = Instant::now();
+        let mut db = Connection::open(&db_path).unwrap();
+        crate::core::database::ensure_canonical_schema(&mut db).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = OFF;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -131072;",
+        )
+        .unwrap();
+        drop_import_indexes(&db).unwrap();
+
+        let file = File::open(&json_path).unwrap();
+        let added = import_yomitan_dexie_reader(&mut db, file, "bench.json", |_, _, _, _, _, _| {})
+            .unwrap();
+        rebuild_import_indexes(&db).unwrap();
+        let elapsed = started.elapsed();
+
+        let mut stmt = db
+            .prepare("SELECT dict_name, COUNT(*) FROM entries GROUP BY dict_name ORDER BY COUNT(*) DESC")
+            .unwrap();
+        let counts: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let meta_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM dictionary_meta", [], |r| r.get(0))
+            .unwrap();
+        eprintln!(
+            "Imported {added} entries across {meta_count} dictionaries in {:.2}s: {:?}",
+            elapsed.as_secs_f64(),
+            counts
+        );
+        assert!(added > 0);
+        assert!(meta_count > 0);
+
+        // Quick lookup sanity check on the real imported data.
+        let found = crate::dictionary_engine::scan_cursor_in_db(&db, "先駆者", 0).unwrap();
+        assert_eq!(found.word, "先駆者");
+        assert!(!found.entries.is_empty());
+
+        drop(stmt);
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }

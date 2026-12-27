@@ -1,13 +1,16 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import TextContainer from '../src/components/TextContainer';
+import SettingsAI from '../src/components/Settings/SettingsAI';
 import AiPanel, { type AiPanelRequest } from '../src/components/AiPanel';
 import { themes } from '../src/utils/constants';
 import '../src/index.css';
 import '../src/App.css';
+import '../src/styles/design.css';
 
 // Browser check for the AI panel: reader line buttons, picking lines and the
-// docked panel with a streamed answer. Native commands are mocked.
+// docked panel with a streamed answer. `?settings` shows the provider settings
+// instead. Native commands are mocked; the key "bad" is refused.
 
 Object.entries(themes.dark).forEach(([key, value]) => document.documentElement.style.setProperty(key, String(value)));
 
@@ -24,6 +27,8 @@ const listeners = new Map<string, number[]>();
 let nextCallback = 1;
 const w = window as any;
 w.__aiCalls = [];
+w.__aiKeys = {};
+w.__aiLocal = 4977171584;
 w.__TAURI_INTERNALS__ = {
     transformCallback: (cb: (event: unknown) => void) => { const id = nextCallback++; callbacks.set(id, cb); return id; },
     unregisterCallback: (id: number) => callbacks.delete(id),
@@ -37,7 +42,15 @@ w.__TAURI_INTERNALS__ = {
             ] },
         ] };
         if (command === 'ai_history_save') { w.__aiSaved = args.data; return null; }
+        if (command === 'ai_status') return { keys: { ...w.__aiKeys }, keyError: null, localBytes: w.__aiLocal };
+        if (command === 'ai_set_key') { w.__aiKeys[args.provider] = Boolean(args.key); w.__aiBad = args.key === 'bad'; return null; }
+        if (command === 'ai_delete_local_data') { w.__aiLocal = 0; return null; }
+        if (command === 'ai_list_models') return [
+            { id: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', inputPrice: 0.13, outputPrice: 0.59 },
+            { id: 'anthropic/claude-haiku-5.5', name: 'Claude Haiku 5.5', inputPrice: 0.1, outputPrice: 0.5 },
+        ];
         if (command === 'ai_chat') {
+            if (w.__aiBad) throw 'auth|401: Incorrect API key provided';
             w.__aiCalls.push(args);
             if (args.messages[0].content.startsWith('You extract')) {
                 await new Promise((r) => setTimeout(r, 300));
@@ -50,7 +63,7 @@ w.__TAURI_INTERNALS__ = {
                 emit({ requestId: args.requestId, content: piece, reasoning: '' });
                 await new Promise((r) => setTimeout(r, 15));
             }
-            return { content: text, tokensPerSecond: 80 };
+            return { content: text, inputTokens: 900, outputTokens: 350 };
         }
         if (command.startsWith('plugin:')) return null;
         return null;
@@ -84,10 +97,19 @@ function Harness() {
                         />
                     </main>
                 </div>
-                <AiPanel open={open} settings={{ appLanguage: 'ru', aiExplainLanguage: 'ru', aiModel: 'gemma-4-e4b' }} request={request} activeTabId={tab.id} activeTabName={tab.name} onClose={() => setOpen(false)} />
+                <AiPanel open={open} settings={{ appLanguage: 'ru', aiExplainLanguage: 'ru', aiProvider: 'deepseek' }} request={request} activeTabId={tab.id} activeTabName={tab.name} onClose={() => setOpen(false)} />
             </div>
         </div>
     );
 }
 
-createRoot(document.getElementById('root')!).render(<Harness />);
+function SettingsHarness() {
+    const [settings, setSettings] = useState<any>({ appLanguage: new URLSearchParams(location.search).get('lang') || 'ru' });
+    return (
+        <div style={{ maxWidth: 720, margin: '0 auto', padding: 16, background: 'var(--bg-main)' }}>
+            <SettingsAI settings={settings} updateSetting={(key, value) => setSettings((prev: any) => ({ ...prev, [key]: value }))} highlighted={false} />
+        </div>
+    );
+}
+
+createRoot(document.getElementById('root')!).render(location.search.includes('settings') ? <SettingsHarness /> : <Harness />);

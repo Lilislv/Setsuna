@@ -2,6 +2,7 @@ import { AppSettings } from "../components/SettingsModal";
 import type { TabShare } from "./sharedReading";
 import type { BookFileExt, EpubBookNote, EpubHighlight, EpubReadingPoint } from "../features/epub/epubModel";
 import type { HariBinding, TabHookSource } from "../features/hari/hariTypes";
+import type { TabBoardNote } from "../features/board/boardTypes";
 
 export interface TabStats { chars: number; words: number; sentences: number; time: number; }
 export interface ReadingSpeedSample {
@@ -113,6 +114,8 @@ export interface Tab {
     sharedOriginUid?: string;
     /** Shared reading: this tab is broadcast to a room (host) or follows one (viewer). */
     shared?: TabShare;
+    /** Per-tab grammar & important notes board (persisted and synced live in shared reading). */
+    boardNotes?: TabBoardNote[];
 }
 
 /** Tabs that take no new text and can't be edited: archived ones and the ones following a room. */
@@ -147,7 +150,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     ankiFieldWord: '', ankiFieldReading: '', ankiFieldMeaning: '', ankiFieldSentence: '', ankiFieldSentenceFurigana: '', ankiFieldDict: '',
     ankiFieldAudio: '', ankiFieldPitch: '', ankiFieldFreq: '', ankiFieldScreenshot: '',
     ankiShowButtonNormal: true, ankiShowButtonScreenshot: true,
+    ankiWarnMissingAudio: true,
     dictionaries: [], autoPlayAudio: true, syncPin: '',
+    tabAutoSync: false, tabAutoSyncDailyBackup: true, tabSyncDeviceName: '',
     remoteCaptureAgentUrl: '', remoteCaptureAgentToken: '', localCaptureAgentToken: '',
     textSyncServerEnabled: false,
     textSyncServerPort: 48732,
@@ -187,7 +192,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     aiSourceLanguage: 'auto',
     aiDetail: 'detailed',
     aiCustomPrompt: '',
-    aiModel: 'gemma-4-e4b',
+    aiProvider: 'openrouter',
+    aiModels: {},
+    aiBaseUrl: '',
     jlModeBacklogCapacity: 300,
     jlModeHideLookupOnNewText: true,
     mobileOverlayEnabled: false,

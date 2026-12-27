@@ -4,7 +4,7 @@ export interface HariBinding {
     exeName: string;
     /** Optional full path to the executable on disk */
     exePath?: string;
-    /** Relative path inside Agent scripts/ (e.g. "PC_Cartagra_FHD.js") or absolute path to custom .js */
+    /** Relative path inside Hari scripts/ (e.g. "PC_Cartagra_FHD.js") or absolute path to custom .js */
     scriptPath: string;
     /** Optional clean display name */
     scriptName?: string;
@@ -40,7 +40,7 @@ export interface HariStatusSnapshot {
     scriptName: string | null;
     pid: number | null;
     error: string | null;
-    agentDir: string | null;
+    enginePath: string | null;
     scriptsDir: string | null;
     runtimeInstalled: boolean;
     scriptCount: number;
@@ -99,7 +99,7 @@ export const EMPTY_HARI_STATUS: HariStatusSnapshot = {
     scriptName: null,
     pid: null,
     error: null,
-    agentDir: null,
+    enginePath: null,
     scriptsDir: null,
     runtimeInstalled: false,
     scriptCount: 0,
@@ -254,7 +254,7 @@ export function formatHariTopBarLabel(state: HariStateKind, isEn: boolean, exeNa
         case 'script_not_found':
             return isEn ? 'No script' : 'Нет скрипта';
         case 'runtime_missing':
-            return isEn ? 'Set up Hari' : 'Настроить Hari';
+            return isEn ? 'No engine' : 'Нет движка';
         case 'error':
             return isEn ? 'Hari error' : 'Ошибка Hari';
         case 'disabled':
@@ -274,7 +274,7 @@ export function formatHariStatusText(state: HariStateKind, isEn: boolean): strin
         case 'script_not_found':
             return isEn ? 'Script not found' : 'Не найден скрипт';
         case 'runtime_missing':
-            return isEn ? 'Engine not set up' : 'Движок не настроен';
+            return isEn ? 'Engine missing' : 'Движок не найден';
         case 'error':
             return isEn ? 'Hook error' : 'Ошибка хука';
         case 'disabled':

@@ -23,6 +23,13 @@ import {
     type SharedProfile,
 } from "./sharedReading";
 import { appendSpeedSample } from "./speedSamples";
+import {
+    applyBoardNoteDelete,
+    applyBoardNoteUpsert,
+    mergeBoardNotes,
+    sanitizeBoardNote,
+    type TabBoardNote,
+} from "../features/board/boardTypes";
 
 // Keeps one peer-to-peer room per shared tab. A host tab sends every change of
 // its lines to the viewers; a viewer tab takes its lines from the host.
@@ -79,6 +86,7 @@ export function useSharedReading({
     onViewerTimerSync,
     onViewerActivity,
     onViewerStreamEnded,
+    onRemoteBoardActivity,
     captureHostScreenshot,
 }: {
     tabs: Tab[];
@@ -91,6 +99,7 @@ export function useSharedReading({
     onViewerTimerSync: (running: boolean) => void;
     onViewerActivity: () => void;
     onViewerStreamEnded?: (tabId: number) => void;
+    onRemoteBoardActivity?: (tabId: number) => void;
     captureHostScreenshot: (tabId: number) => Promise<string | null>;
 }) {
     const [status, setStatus] = useState<Record<number, ShareStatus>>({});
@@ -116,6 +125,8 @@ export function useSharedReading({
     onViewerActivityRef.current = onViewerActivity;
     const onViewerStreamEndedRef = useRef(onViewerStreamEnded);
     onViewerStreamEndedRef.current = onViewerStreamEnded;
+    const onRemoteBoardRef = useRef(onRemoteBoardActivity);
+    onRemoteBoardRef.current = onRemoteBoardActivity;
     const captureHostRef = useRef(captureHostScreenshot);
     captureHostRef.current = captureHostScreenshot;
     const readyTimersRef = useRef(new Map<number, number>());
@@ -272,7 +283,11 @@ export function useSharedReading({
                     offset: sliced.offset,
                 };
                 entry.room = new HostRoom(share.code, {
-                    snapshot: () => ({ title: entry.sentTitle, lines: entry.sent }),
+                    snapshot: () => ({
+                        title: entry.sentTitle,
+                        lines: entry.sent,
+                        boardNotes: tabsRef.current.find((t) => t.id === id)?.boardNotes || [],
+                    }),
                     originUid,
                     profile: profileRef.current,
                     timerRunning: !isPausedRef.current,
@@ -286,6 +301,21 @@ export function useSharedReading({
                             ...spotlight,
                             lineIndex: spotlight.lineIndex + entry.offset,
                         }),
+                    onBoardUpsert: (note) => {
+                        setTabs((prev) =>
+                            prev.map((t) =>
+                                t.id === id ? { ...t, boardNotes: applyBoardNoteUpsert(t.boardNotes, note) } : t,
+                            ),
+                        );
+                        onRemoteBoardRef.current?.(id);
+                    },
+                    onBoardDelete: (noteId) => {
+                        setTabs((prev) =>
+                            prev.map((t) =>
+                                t.id === id ? { ...t, boardNotes: applyBoardNoteDelete(t.boardNotes, noteId) } : t,
+                            ),
+                        );
+                    },
                     onCaptureScreenshot: () => captureHostRef.current(id),
                     onRelayStats: (relays) => patchStatus(id, { relays }),
                     onError: (error) => patchStatus(id, { error }),
@@ -383,6 +413,42 @@ export function useSharedReading({
                             setTabs((prev) =>
                                 prev.map((t) =>
                                     t.id === id && t.shared?.role === "viewer" ? { ...t, name: message.title } : t,
+                                ),
+                            );
+                        } else if (message.t === "board-snapshot") {
+                            const incoming = Array.isArray(message.notes)
+                                ? message.notes
+                                      .map((n) => sanitizeBoardNote(n))
+                                      .filter((n): n is TabBoardNote => Boolean(n))
+                                : [];
+                            setTabs((prev) =>
+                                prev.map((t) =>
+                                    t.id === id && t.shared?.role === "viewer"
+                                        ? { ...t, boardNotes: mergeBoardNotes(t.boardNotes, incoming) }
+                                        : t,
+                                ),
+                            );
+                        } else if (message.t === "board-upsert") {
+                            const clean = sanitizeBoardNote(message.note);
+                            if (!clean) return;
+                            setTabs((prev) =>
+                                prev.map((t) =>
+                                    t.id === id && t.shared?.role === "viewer"
+                                        ? { ...t, boardNotes: applyBoardNoteUpsert(t.boardNotes, clean) }
+                                        : t,
+                                ),
+                            );
+                            if (clean.authorName !== profileRef.current.name) {
+                                onRemoteBoardRef.current?.(id);
+                            }
+                        } else if (message.t === "board-delete") {
+                            const noteId = typeof message.id === "string" ? message.id.trim() : "";
+                            if (!noteId) return;
+                            setTabs((prev) =>
+                                prev.map((t) =>
+                                    t.id === id && t.shared?.role === "viewer"
+                                        ? { ...t, boardNotes: applyBoardNoteDelete(t.boardNotes, noteId) }
+                                        : t,
                                 ),
                             );
                         } else if (ROOM_OPS.has(message.t)) {
@@ -572,6 +638,7 @@ export function useSharedReading({
                                   archived: false,
                                   stats: nextStats,
                                   speedSamples: nextSamples,
+                                  boardNotes: mergeBoardNotes(t.boardNotes, viewerTab.boardNotes),
                               }
                             : t,
                     ),
@@ -683,6 +750,43 @@ export function useSharedReading({
         return entry.room.requestScreenshot();
     }, []);
 
+    const upsertBoardNote = useCallback(
+        (tabId: number, note: TabBoardNote) => {
+            const clean = sanitizeBoardNote(note);
+            if (!clean) return;
+            setTabs((prev) =>
+                prev.map((t) =>
+                    t.id === tabId ? { ...t, boardNotes: applyBoardNoteUpsert(t.boardNotes, clean) } : t,
+                ),
+            );
+            const entry = entriesRef.current.get(tabId);
+            if (entry?.role === "host") {
+                entry.room.broadcastBoardUpsert(clean);
+            } else if (entry?.role === "viewer") {
+                entry.room.sendBoardUpsert(clean);
+            }
+        },
+        [setTabs],
+    );
+
+    const deleteBoardNote = useCallback(
+        (tabId: number, noteId: string) => {
+            if (!noteId) return;
+            setTabs((prev) =>
+                prev.map((t) =>
+                    t.id === tabId ? { ...t, boardNotes: applyBoardNoteDelete(t.boardNotes, noteId) } : t,
+                ),
+            );
+            const entry = entriesRef.current.get(tabId);
+            if (entry?.role === "host") {
+                entry.room.broadcastBoardDelete(noteId);
+            } else if (entry?.role === "viewer") {
+                entry.room.sendBoardDelete(noteId);
+            }
+        },
+        [setTabs],
+    );
+
     const viewerActivity: Record<number, MemberActivity> = {};
     for (const tab of tabs) {
         if (tab.shared?.role === "viewer") {
@@ -707,5 +811,7 @@ export function useSharedReading({
         sendSpotlight,
         dismissSpotlight,
         requestScreenshot,
+        upsertBoardNote,
+        deleteBoardNote,
     };
 }

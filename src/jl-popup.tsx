@@ -12,6 +12,7 @@ import "./styles/motion.css";
 import "./App.css";
 import "./jl-popup.css";
 import { disableNativeContextMenu } from "./utils/nativeContextMenu";
+import { useFlowAnkiDeck, useFlowCaptureSource } from "./utils/flowCaptureSource";
 
 disableNativeContextMenu();
 
@@ -47,6 +48,28 @@ function JlPopup() {
         void loadCustomFont(settings);
     }, [settings]);
 
+    // A native alert() in this non-activating window opens a modal dialog that
+    // can't take focus, blocks the popup's script and counts as a click outside
+    // (which hides the lookup). Card add results show as an in-popup notice instead.
+    const [notice, setNotice] = useState("");
+    useEffect(() => {
+        const nativeAlert = window.alert;
+        window.alert = (message?: any) => setNotice(String(message ?? ""));
+        return () => {
+            window.alert = nativeAlert;
+        };
+    }, []);
+    useEffect(() => {
+        if (!notice) return;
+        const timer = window.setTimeout(() => setNotice(""), 5000);
+        return () => window.clearTimeout(timer);
+    }, [notice]);
+
+    const captureSource = useFlowCaptureSource();
+    const [tabAnkiDeck, syncTabAnkiDeck] = useFlowAnkiDeck();
+    const effectiveAnkiDeck = tabAnkiDeck || settings.ankiDeck;
+    const syncTabAnkiDeckRef = useRef(syncTabAnkiDeck);
+    syncTabAnkiDeckRef.current = syncTabAnkiDeck;
     const [shown, setShown] = useState(false);
     const refreshPayloadRef = useRef<() => void>(() => {});
     useEffect(() => {
@@ -69,10 +92,11 @@ function JlPopup() {
         refreshPayloadRef.current = refreshPayload;
         let unlistenHidden: (() => void) | undefined;
         listen<any>("jl_lookup_result", (event) => {
+            syncTabAnkiDeckRef.current();
             applyPayload(event.payload);
             setShown(true);
         }).then((fn) => { unlisten = fn; });
-        listen("jl_lookup_hidden", () => setShown(false)).then((fn) => { unlistenHidden = fn; });
+        listen("jl_lookup_hidden", () => { setShown(false); setNotice(""); }).then((fn) => { unlistenHidden = fn; });
         refreshPayload();
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") void invoke("hide_jl_lookup_window");
@@ -90,6 +114,7 @@ function JlPopup() {
     useEffect(() => {
         if (!shown) return;
         const syncSettings = () => {
+            syncTabAnkiDeckRef.current();
             const raw = localStorage.getItem(SETTINGS_KEY) || "{}";
             if (raw === settingsRawRef.current) return;
             settingsRawRef.current = raw;
@@ -157,6 +182,11 @@ function JlPopup() {
             >
                 ×
             </button>
+            {notice && (
+                <div className="jl-popup-notice" role="status" onClick={() => setNotice("")}>
+                    {notice}
+                </div>
+            )}
             <div className="jl-popup-content">
                 {stack.length === 0 && (
                     <div className="jl-popup-empty">
@@ -170,7 +200,8 @@ function JlPopup() {
                     onReplaceAt={replaceAt}
                     onSlice={slice}
                     settings={popupSettings}
-                    ankiDeck={settings.ankiDeck}
+                    ankiDeck={effectiveAnkiDeck}
+                    captureSource={captureSource}
                     screenshotSource={{ kind: "internal" }}
                 />
             </div>

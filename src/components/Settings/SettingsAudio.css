@@ -4,6 +4,7 @@
 .audio-settings header { display: grid; gap: 8px; }
 .audio-settings-section { display: grid; gap: 10px; padding-top: 18px; border-top: 1px solid var(--border-main); }
 .audio-settings label { font-size: 13px; font-weight: 600; }
+.audio-settings label.audio-settings-check { display: flex; align-items: center; gap: 10px; margin-top: 4px; font-weight: 500; color: var(--text-main); cursor: pointer; }
 .audio-settings select { width: 100%; max-width: 100%; min-width: 0; }
 .audio-settings-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .audio-settings-row h4 { flex: 1; }

@@ -606,6 +606,116 @@ export async function downloadAppDataJson<T>(accessToken: string, name: string, 
     }
 }
 
+/** Uploads binary bytes (e.g. gzipped tab payload) to appDataFolder, creating a new file when `fileId` is absent. */
+export async function uploadAppDataBytes(
+    accessToken: string,
+    name: string,
+    bytes: Uint8Array,
+    contentType = 'application/gzip',
+    existingFileId?: string | null,
+    appProperties?: Record<string, string>,
+): Promise<string> {
+    let targetId = existingFileId?.trim() || '';
+    let createdHere = false;
+    if (!targetId) {
+        targetId = await createAppDataFileMetadata(accessToken, name, appProperties);
+        createdHere = true;
+    }
+    const doUpload = (id: string) =>
+        driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(id)}?uploadType=media&fields=id`, {
+            method: 'PATCH',
+            headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': contentType },
+            body: bytes as unknown as BodyInit,
+        });
+    try {
+        let res = await doUpload(targetId);
+        if (res.status === 404 && !createdHere) {
+            targetId = await createAppDataFileMetadata(accessToken, name, appProperties);
+            createdHere = true;
+            res = await doUpload(targetId);
+        }
+        await parseGoogleJson(res, `${name} binary upload failed`);
+        return targetId;
+    } catch (error) {
+        if (createdHere && targetId) {
+            await deleteDriveFile(accessToken, targetId).catch(() => undefined);
+        }
+        throw error;
+    }
+}
+
+/** Downloads raw bytes of a Drive file by ID. */
+export async function downloadDriveFileBytes(accessToken: string, fileId: string): Promise<Uint8Array> {
+    const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+        const details = await res.text().catch(() => '');
+        throw Object.assign(new Error(`Drive file download failed: ${details || res.status}`), { status: res.status });
+    }
+    return new Uint8Array(await res.arrayBuffer());
+}
+
+/**
+ * Uploads an automatic safety backup into the Drive backup archive and rotates
+ * old automatic backups beyond `maxKeep` while leaving manual backups untouched.
+ */
+export async function uploadAutoBackupToDrive(
+    accessToken: string,
+    data: any,
+    maxKeep = 7,
+): Promise<DriveFileInfo> {
+    const createdAt = new Date().toISOString();
+    const dateStr = createdAt.replace(/[:.]/g, '-');
+    const fileName = `${BACKUP_PREFIX}auto_${dateStr}.json`;
+    const payload = {
+        ...data,
+        schemaVersion: 3,
+        createdAt,
+        metadata: {
+            date: createdAt,
+            platform: navigator.platform || 'unknown',
+            autoSyncBackup: true,
+            ...(data?.metadata || {}),
+        },
+    };
+    const fileId = await createAppDataFileMetadata(accessToken, fileName, {
+        setsunaKind: 'backup',
+        setsunaAutoBackup: '1',
+        schemaVersion: '3',
+        platform: String(payload.metadata.platform).slice(0, 120),
+    });
+    let uploaded: DriveFileInfo;
+    try {
+        const uploadRes = await driveFetch(
+            `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media&fields=id,name,createdTime,modifiedTime,size,appProperties`,
+            {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            },
+        );
+        uploaded = await parseGoogleJson(uploadRes, 'Auto-backup upload failed') as DriveFileInfo;
+    } catch (error) {
+        await deleteDriveFile(accessToken, fileId).catch(() => undefined);
+        throw error;
+    }
+    try {
+        const allBackups = await listBackups(accessToken);
+        const autoBackups = allBackups.filter(
+            (file) => file.appProperties?.setsunaAutoBackup === '1' || file.name.startsWith(`${BACKUP_PREFIX}auto_`),
+        );
+        for (const stale of autoBackups.slice(Math.max(1, maxKeep))) {
+            if (stale.id !== uploaded.id) {
+                await deleteDriveFile(accessToken, stale.id).catch(() => undefined);
+            }
+        }
+    } catch {
+        // Rotation is best-effort; never fail a completed auto-backup upload.
+    }
+    return uploaded;
+}
+
 export async function listBackups(accessToken: string): Promise<DriveFileInfo[]> {
     const files = await listAllAppDataFiles(accessToken);
     return files

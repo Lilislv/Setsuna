@@ -5,6 +5,16 @@
 
 ---
 
+## 2026-12-06 — Flow lookup: "+ 📷" (add with screenshot)
+- The Flow lookup window has no tab, so `LookupEntryItem` had no `captureSource` and fell through to `settings.hookProcesses` → "select a screenshot process". New `src/utils/flowCaptureSource.ts`: the main window publishes the active tab's `captureSource` (else the game Hari is connected to for that tab: exeName + pid + `tab.hari.exePath`) to localStorage `setsuna-flow-capture-source`; `jl-popup.tsx` reads it via `useFlowCaptureSource()` (live through the `storage` event) and passes it to `Lookuper`.
+- `App.tsx`: one import + one `usePublishFlowCaptureSource(resolveFlowCaptureSource(activeTab, hari.status))` line after `useHariAutoPause`.
+- Test `tests/flow-capture-source.test.mjs`; harness `tests/browser-flow-popup.html` mocks `take_smart_screenshot`.
+
+## 2026-12-06 — Flow lookup: add buttons and close button
+- `src/jl-popup.tsx`: `window.alert` is replaced by an in-popup notice (`.jl-popup-notice`, bottom, 5 s, click to dismiss). A native alert in the non-activating `jl_lookup` window opened an unfocusable modal that blocked the popup and, being outside the Flow rects, made the outside-tap watcher hide the lookup. Since the online-audio change every word without a JapanesePod101 recording returns `warning`, so this hit often.
+- `src/jl-popup.css`: `.jl-popup-content` gets `z-index: 0` (own stacking context). The article's `.dict-popup` z-index 10000 used to sit above the × close button and anything else in the popup root.
+- New harness `tests/browser-flow-popup.html` (mock bridge, label `jl_lookup`).
+
 ## 2026-12-06 — First unstable publish; repaired shigatsu Anki notes
 - Published `0.6.1-unstable.1` (Unstable #1 · based on 0.6.0) with `scripts/publish-unstable.mjs --yes`: GitHub pre-release tag `unstable` (on old `origin/dev`, not marked latest; stable latest stays `v0.6.0`). `src/unstable-changes.json` now has build 1 with 7 entries; commit it with the code so the counter does not restart.
 - Repaired 11 `Setsuna Japanese` notes in deck `all::shigatsu` whose `ExpressionAudio` held the AnkiConnect languagepod101 error text: 9 got real JapanesePod101 audio (`setsuna_audio_<sha1>.mp3`), 2 cleared (site returns the "no recording" placeholder). `ExpressionReading` filled from furigana. One-off AnkiConnect script, no code change.

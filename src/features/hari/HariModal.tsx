@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type { CaptureSourceBinding } from '../../utils/constants';
 import { HariIcon } from './HariIcon';
+import type { HariScriptsUpdatedNotice } from './useHari';
 import {
     formatHariStatusText,
     isHariConfigured,
@@ -43,12 +44,14 @@ interface HariModalProps {
     binding: HariBinding | null | undefined;
     captureSource?: CaptureSourceBinding | null;
     status: HariStatusSnapshot;
-    downloadProgress: HariDownloadProgress | null;
     onSave: (tabId: number, binding: HariBinding | null) => void;
-    onSetAgentDir: (dir: string | null) => Promise<HariStatusSnapshot>;
-    onInstallEngine: () => Promise<HariStatusSnapshot>;
-    onUpdateScripts: () => Promise<{ scriptCount: number; status: HariStatusSnapshot }>;
+    onUpdateScripts: () => Promise<{ scriptCount: number; status: HariStatusSnapshot; warning?: string | null }>;
     onClearLogs: () => Promise<void>;
+    autoSyncScripts?: boolean;
+    onToggleAutoSyncScripts?: (next: boolean) => void;
+    onCheckScriptsUpdate?: (forceCheck?: boolean) => Promise<unknown>;
+    lastScriptsUpdate?: HariScriptsUpdatedNotice | null;
+    onDismissScriptsUpdate?: () => void;
 }
 
 const EMULATOR_OPTIONS = ['Auto', 'Yuzu', 'Eden', 'Ryujinx'] as const;
@@ -60,6 +63,14 @@ function normalizeIconSrc(icon?: string | null): string {
     return trimmed.startsWith('data:') ? trimmed : `data:image/png;base64,${trimmed}`;
 }
 
+function formatBytesShort(bytes: number, isEn: boolean): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '';
+    if (bytes < 1024 * 1024) {
+        return `${Math.max(1, Math.round(bytes / 1024))} ${isEn ? 'KB' : 'КБ'}`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} ${isEn ? 'MB' : 'МБ'}`;
+}
+
 export default function HariModal({
     open,
     onClose,
@@ -69,12 +80,14 @@ export default function HariModal({
     binding,
     captureSource,
     status,
-    downloadProgress,
     onSave,
-    onSetAgentDir,
-    onInstallEngine,
     onUpdateScripts,
     onClearLogs,
+    autoSyncScripts = true,
+    onToggleAutoSyncScripts,
+    onCheckScriptsUpdate,
+    lastScriptsUpdate,
+    onDismissScriptsUpdate,
 }: HariModalProps) {
     const L = (en: string, ru: string) => (isEn ? en : ru);
 
@@ -97,10 +110,10 @@ export default function HariModal({
     const [loadingScripts, setLoadingScripts] = useState(false);
     const [scriptQuery, setScriptQuery] = useState('');
 
+    const [downloadProgress, setDownloadProgress] = useState<HariDownloadProgress | null>(null);
     const [busyAction, setBusyAction] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
     const [showLogs, setShowLogs] = useState(false);
-    const [showEnginePanel, setShowEnginePanel] = useState(false);
 
     const autoSyncedScriptsRef = useRef(false);
     const logsEndRef = useRef<HTMLDivElement>(null);
@@ -174,6 +187,65 @@ export default function HariModal({
 
     const onUpdateScriptsRef = useRef(onUpdateScripts);
     onUpdateScriptsRef.current = onUpdateScripts;
+    const onCheckScriptsUpdateRef = useRef(onCheckScriptsUpdate);
+    onCheckScriptsUpdateRef.current = onCheckScriptsUpdate;
+    const autoSyncScriptsRef = useRef(autoSyncScripts);
+    autoSyncScriptsRef.current = autoSyncScripts;
+
+    // Live-reload scripts list whenever background auto-sync downloads new scripts while the modal is open
+    useEffect(() => {
+        if (!open) return;
+        let disposed = false;
+        let unlisten: (() => void) | null = null;
+        void listen('hari://scripts-updated', () => {
+            if (!disposed) void loadScripts();
+        }).then((fn) => {
+            if (disposed) fn();
+            else unlisten = fn;
+        }).catch(() => {});
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
+    }, [open, loadScripts]);
+
+    // Keep download progress local to this modal so the main App tree never re-renders while syncing scripts
+    useEffect(() => {
+        if (!open) {
+            setDownloadProgress(null);
+            return;
+        }
+        let disposed = false;
+        let clearTimer: number | null = null;
+        let unlisten: (() => void) | null = null;
+        void listen<HariDownloadProgress>('hari://download', (event) => {
+            if (disposed || !event.payload) return;
+            const p = event.payload;
+            if (clearTimer !== null) {
+                window.clearTimeout(clearTimer);
+                clearTimer = null;
+            }
+            if (p.phase === 'idle' || p.phase === 'error') {
+                setDownloadProgress(null);
+                return;
+            }
+            setDownloadProgress(p);
+            if (p.phase === 'done') {
+                clearTimer = window.setTimeout(() => {
+                    if (!disposed) setDownloadProgress(null);
+                }, 1600);
+            }
+        }).then((fn) => {
+            if (disposed) fn();
+            else unlisten = fn;
+        }).catch(() => {});
+
+        return () => {
+            disposed = true;
+            if (clearTimer !== null) window.clearTimeout(clearTimer);
+            unlisten?.();
+        };
+    }, [open]);
 
     useEffect(() => {
         if (!open) return;
@@ -187,7 +259,6 @@ export default function HariModal({
         setScriptQuery('');
         setActionError(null);
         setPickHint(null);
-        setShowEnginePanel(!status.runtimeInstalled);
         void loadProcesses();
         void loadScripts().then((list) => {
             // Auto-pull scripts from both repos (0xDC00/scripts + Lilislv/sdfdsfs) on first open
@@ -195,9 +266,22 @@ export default function HariModal({
                 autoSyncedScriptsRef.current = true;
                 setBusyAction('scripts');
                 void onUpdateScriptsRef.current()
-                    .then(() => loadScripts())
+                    .then((res) => {
+                        if (res?.warning) {
+                            setActionError(
+                                L(
+                                    `Base scripts loaded, but custom scripts failed: ${res.warning}`,
+                                    `Базовые скрипты загружены, но не удалось скачать кастомные: ${res.warning}`,
+                                ),
+                            );
+                        }
+                        return loadScripts();
+                    })
                     .catch((err) => setActionError(err instanceof Error ? err.message : String(err)))
                     .finally(() => setBusyAction((cur) => (cur === 'scripts' ? null : cur)));
+            } else if (list.length > 0 && autoSyncScriptsRef.current && !status.downloading) {
+                // Quiet ETag/SHA check (respects 30m cooldown in Rust — zero traffic if recently checked)
+                void onCheckScriptsUpdateRef.current?.(false);
             }
         });
     }, [open, tabId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -435,46 +519,19 @@ export default function HariModal({
         }
     };
 
-    const handlePickAgentFolder = async () => {
-        setActionError(null);
-        try {
-            const picked = await openDialog({
-                multiple: false,
-                directory: true,
-                title: L('Select Agent / Agent Custom folder', 'Выбери папку с Agent / Agent Custom'),
-            });
-            if (typeof picked === 'string' && picked.trim()) {
-                setBusyAction('dir');
-                await onSetAgentDir(picked);
-                await loadScripts();
-                setShowEnginePanel(false);
-            }
-        } catch (err) {
-            setActionError(err instanceof Error ? err.message : String(err));
-        } finally {
-            setBusyAction(null);
-        }
-    };
-
-    const handleInstallEngine = async () => {
-        setActionError(null);
-        setBusyAction('install');
-        try {
-            await onInstallEngine();
-            await loadScripts();
-            setShowEnginePanel(false);
-        } catch (err) {
-            setActionError(err instanceof Error ? err.message : String(err));
-        } finally {
-            setBusyAction(null);
-        }
-    };
-
     const handleUpdateScripts = async () => {
         setActionError(null);
         setBusyAction('scripts');
         try {
-            await onUpdateScripts();
+            const res = await onUpdateScripts();
+            if (res?.warning) {
+                setActionError(
+                    L(
+                        `Base scripts loaded, but custom scripts failed: ${res.warning}`,
+                        `Базовые скрипты загружены, но не удалось скачать кастомные: ${res.warning}`,
+                    ),
+                );
+            }
             await loadScripts();
         } catch (err) {
             setActionError(err instanceof Error ? err.message : String(err));
@@ -486,6 +543,11 @@ export default function HariModal({
     const progressPct = downloadProgress && downloadProgress.total > 0
         ? Math.min(100, Math.round((downloadProgress.downloaded / downloadProgress.total) * 100))
         : null;
+    const progressDetail = progressPct !== null
+        ? `${progressPct}%`
+        : downloadProgress && downloadProgress.downloaded > 0
+            ? formatBytesShort(downloadProgress.downloaded, isEn)
+            : '';
 
     return (
         <div className="hari-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !pickingWindow) onClose(); }}>
@@ -508,77 +570,23 @@ export default function HariModal({
                         </p>
                     </div>
                     <div className="hari-head-actions">
-                        <button
-                            type="button"
-                            className={`hari-engine-toggle${showEnginePanel ? ' is-open' : ''}`}
-                            onClick={() => setShowEnginePanel((v) => !v)}
-                            title={L('Engine & script folder', 'Движок Hari')}
-                        >
-                            {status.runtimeInstalled
-                                ? L('Engine ✓', 'Движок ✓')
-                                : L('Set up engine', 'Настроить движок')}
-                        </button>
                         <button type="button" className="hari-close-btn" onClick={onClose} aria-label={L('Close', 'Закрыть')}>
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12" /></svg>
                         </button>
                     </div>
                 </header>
 
-                {(showEnginePanel || !status.runtimeInstalled || downloadProgress) && (
-                    <section className={`hari-engine-card${!status.runtimeInstalled ? ' is-missing' : ''}`}>
-                        <div className="hari-engine-row">
-                            <div className="hari-engine-info">
-                                <strong>
-                                    {status.runtimeInstalled
-                                        ? L('Hari engine ready', 'Движок Hari готов')
-                                        : L('Install Hari engine to hook games', 'Установи движок Hari для подключения к игре')}
-                                </strong>
-                                <small>
-                                    {status.agentDir
-                                        ? status.agentDir
-                                        : L(
-                                            'Download in one click or point to an existing Agent folder.',
-                                            'Скачай в один клик или укажи готовую папку с Agent.',
-                                        )}
-                                </small>
-                            </div>
-                            <div className="hari-engine-buttons">
-                                <button
-                                    type="button"
-                                    className="hari-btn is-primary"
-                                    disabled={Boolean(busyAction) || status.downloading}
-                                    onClick={handleInstallEngine}
-                                >
-                                    {busyAction === 'install'
-                                        ? L('Downloading…', 'Скачиваю…')
-                                        : status.runtimeInstalled
-                                            ? L('Reinstall', 'Переустановить')
-                                            : L('Download engine', 'Скачать движок')}
-                                </button>
-                                <button
-                                    type="button"
-                                    className="hari-btn"
-                                    disabled={Boolean(busyAction) || status.downloading}
-                                    onClick={handlePickAgentFolder}
-                                >
-                                    {L('Agent folder…', 'Папка Agent…')}
-                                </button>
-                            </div>
+                {!status.runtimeInstalled && (
+                    <section className="hari-engine-card is-missing">
+                        <div className="hari-engine-info">
+                            <strong>{L('Built-in Hari engine (Frida) is missing', 'Встроенный движок Hari (Frida) не найден')}</strong>
+                            <small>
+                                {L(
+                                    'Reinstall Setsuna or check that bin/hari-engine.exe was not quarantined by antivirus.',
+                                    'Переустанови Setsuna или проверь, что антивирус не убрал bin/hari-engine.exe в карантин.',
+                                )}
+                            </small>
                         </div>
-                        {downloadProgress && (
-                            <div className="hari-progress">
-                                <div className="hari-progress-head">
-                                    <span>{downloadProgress.message}</span>
-                                    {progressPct !== null && <span>{progressPct}%</span>}
-                                </div>
-                                <div className="hari-progress-track">
-                                    <div
-                                        className={`hari-progress-fill${progressPct === null ? ' is-indeterminate' : ''}`}
-                                        style={progressPct !== null ? { width: `${progressPct}%` } : undefined}
-                                    />
-                                </div>
-                            </div>
-                        )}
                     </section>
                 )}
 
@@ -715,12 +723,29 @@ export default function HariModal({
                                 2. {L('Script', 'Скрипт')} {scripts.length > 0 ? `(${scripts.length})` : ''}
                             </span>
                             <div className="hari-col-actions">
+                                {onToggleAutoSyncScripts && (
+                                    <button
+                                        type="button"
+                                        className={`hari-mini-btn hari-autosync-btn${autoSyncScripts ? ' is-active' : ''}`}
+                                        onClick={() => {
+                                            const next = !autoSyncScripts;
+                                            onToggleAutoSyncScripts(next);
+                                            if (next) void onCheckScriptsUpdate?.(true);
+                                        }}
+                                        aria-pressed={autoSyncScripts}
+                                        title={autoSyncScripts
+                                            ? L('Auto-sync ON: checks 0xDC00/scripts + Lilislv/sdfdsfs for new scripts automatically', 'Автосинк включён: сам проверяет и докачивает новые скрипты из 0xDC00/scripts и Lilislv/sdfdsfs')
+                                            : L('Auto-sync OFF: click to enable automatic script updates', 'Автосинк выключен: нажми, чтобы включить автообновление скриптов')}
+                                    >
+                                        {L('Auto', 'Авто')}
+                                    </button>
+                                )}
                                 <button
                                     type="button"
                                     className="hari-mini-btn"
                                     disabled={busyAction === 'scripts' || status.downloading}
                                     onClick={handleUpdateScripts}
-                                    title={L('Update scripts from official + Lilislv repos', 'Обновить скрипты из двух репозиториев')}
+                                    title={L('Update scripts from official + custom repositories', 'Обновить скрипты из двух репозиториев')}
                                 >
                                     {busyAction === 'scripts' ? L('Updating…', 'Обновляю…') : L('↻ Update', '↻ Обновить')}
                                 </button>
@@ -729,6 +754,43 @@ export default function HariModal({
                                 </button>
                             </div>
                         </div>
+
+                        {lastScriptsUpdate && (lastScriptsUpdate.addedCount > 0 || lastScriptsUpdate.updatedCount > 0) && (
+                            <div
+                                className="hari-sync-notice"
+                                title={lastScriptsUpdate.addedNames.length > 0 ? lastScriptsUpdate.addedNames.join(', ') : undefined}
+                            >
+                                <span>
+                                    ✓ {lastScriptsUpdate.auto ? L('Auto-updated', 'Автосинк') : L('Updated', 'Обновлено')}:{' '}
+                                    {[
+                                        lastScriptsUpdate.addedCount > 0
+                                            ? L(`+${lastScriptsUpdate.addedCount} new`, `+${lastScriptsUpdate.addedCount} новых`)
+                                            : null,
+                                        lastScriptsUpdate.updatedCount > 0
+                                            ? L(`${lastScriptsUpdate.updatedCount} updated`, `${lastScriptsUpdate.updatedCount} обновл.`)
+                                            : null,
+                                    ].filter(Boolean).join(', ')}
+                                </span>
+                                {onDismissScriptsUpdate && (
+                                    <button type="button" className="hari-clear-chip" onClick={onDismissScriptsUpdate} aria-label={L('Close', 'Скрыть')}>×</button>
+                                )}
+                            </div>
+                        )}
+
+                        {downloadProgress && (
+                            <div className="hari-scripts-progress">
+                                <div className="hari-progress-head">
+                                    <span>{downloadProgress.message}</span>
+                                    {progressDetail && <span>{progressDetail}</span>}
+                                </div>
+                                <div className="hari-progress-track">
+                                    <div
+                                        className={`hari-progress-fill${progressPct === null ? ' is-unknown' : ''}`}
+                                        style={progressPct !== null ? { width: `${progressPct}%` } : undefined}
+                                    />
+                                </div>
+                            </div>
+                        )}
 
                         <div className={`hari-selected-box${scriptPath ? ' is-set' : ''}`}>
                             <div className="hari-selected-main">

@@ -29,6 +29,8 @@ import { loadCustomShelves, restoreRetainedBookData, saveCustomShelves, saveReta
 import { mergePortableEpubBackup, type EpubPortableBackup } from "./features/epub/epubBackup";
 import { saveEpubGoals } from "./features/epub/epubTracker";
 import { useEpubSync } from "./features/epub/useEpubSync";
+import { useTabSync } from "./features/tab-sync/useTabSync";
+import { TabSyncConflictModal, TabSyncSnapshotsModal } from "./features/tab-sync/TabSyncModals";
 import { openEpubBook, pruneEpubFiles, scanEpubFolder, storeEpubFile } from "./features/epub/epubApi";
 import { convertMangaToCbz, extractMangaArchive, openMangaVolume, scanMangaFolder, storeMangaVolume, type MangaExportResult } from "./features/manga/mangaApi";
 import { useRemoteMokuroHost } from "./features/manga/useRemoteMokuroHost";
@@ -72,11 +74,15 @@ import { contentFingerprint, createLatestTaskQueue } from './utils/runtimeMemory
 import { selectActiveLookupResult } from './utils/lookupResults';
 import { loadCustomFont } from './utils/customFonts';
 import AiPanel, { type AiPanelRequest } from './components/AiPanel';
-import { AI_DEFAULT_MODEL, aiModelReady, fetchAiStatus } from './utils/aiAssistant';
+import { aiConnectionReady, fetchAiStatus, readAiConnection } from './utils/aiAssistant';
 import { useHari } from './features/hari/useHari';
 import { useHariAutoPause } from './features/hari/useHariAutoPause';
+import { readOverlayMode, startFlowOverlay } from './features/flow-overlay/overlayModel';
+import { resolveFlowCaptureSource, usePublishFlowAnkiDeck, usePublishFlowCaptureSource, usePublishFlowOverlayTargetExe, usePublishFlowTabContext } from './utils/flowCaptureSource';
 import HariModal from './features/hari/HariModal';
 import type { TabHookSource } from './features/hari/hariTypes';
+import TabBoardView from './features/board/TabBoardView';
+import type { TabBoardNote, TabSubView } from './features/board/boardTypes';
 import {
     applyTabOrder,
     extractHookPayload,
@@ -422,6 +428,10 @@ export default function App() {
     const [captureSourceSearch, setCaptureSourceSearch] = useState("");
     const [isCaptureSourceLoading, setIsCaptureSourceLoading] = useState(false);
     const [hariModalTabId, setHariModalTabId] = useState<number | null>(null);
+    const [subViewByTab, setSubViewByTab] = useState<Record<number, TabSubView>>({});
+    const [boardUnreadByTab, setBoardUnreadByTab] = useState<Record<number, boolean>>({});
+    const subViewByTabRef = useRef(subViewByTab);
+    subViewByTabRef.current = subViewByTab;
 
     const [confirmDialog, setConfirmDialog] = useState<{ title: string; message: string; onConfirm: () => void } | null>(null);
     const [notice, setNotice] = useState<{ title?: string; message: string } | null>(null);
@@ -469,6 +479,7 @@ export default function App() {
         activeTabId,
     });
     const workspaceHydratedRef = useRef(false);
+    const [workspaceHydrated, setWorkspaceHydrated] = useState(false);
     const deletedTabIdsRef = useRef<Set<number>>(new Set(readDeletedTabIds()));
     const knownTabIdsRef = useRef<Set<number> | null>(null);
     const workspaceFileWriteQueueRef = useRef(createLatestTaskQueue<string>(
@@ -618,6 +629,7 @@ export default function App() {
             .finally(() => {
                 if (disposed) return;
                 workspaceHydratedRef.current = true;
+                setWorkspaceHydrated(true);
                 if (!knownTabIdsRef.current) knownTabIdsRef.current = new Set(tabsRef.current.map((tab) => tab.id));
                 if (!restoredFromFile) {
                     window.setTimeout(persistWorkspaceNow, 0);
@@ -1243,22 +1255,29 @@ export default function App() {
     // Flow window visibility, kept in sync by the backend (it can also be
     // closed from the Flow window itself).
     const [flowOpen, setFlowOpen] = useState(false);
+    const [flowOverlaySyncNonce, setFlowOverlaySyncNonce] = useState(0);
     useEffect(() => {
         if (isMobileLayout) return;
-        let unlisten: UnlistenFn | undefined;
-        invoke<boolean>("is_jl_mode_window_open").then(setFlowOpen).catch(() => {});
-        listen<boolean>("setsuna://flow-visibility", (event) => setFlowOpen(Boolean(event.payload)))
-            .then((stop) => { unlisten = stop; })
-            .catch(() => {});
-        return () => unlisten?.();
+        const stops: UnlistenFn[] = [];
+        let disposed = false;
+        const on = <T,>(event: string, run: (payload: T) => void) =>
+            listen<T>(event, (e) => run(e.payload)).then((stop) => { if (disposed) stop(); else stops.push(stop); }).catch(() => {});
+        invoke<boolean>("is_jl_mode_window_open").then((open) => { if (!disposed) setFlowOpen(open); }).catch(() => {});
+        on<boolean>("setsuna://flow-visibility", (open) => setFlowOpen(Boolean(open)));
+        on<boolean>("flow_overlay_active", (active) => { if (active) setFlowOverlaySyncNonce((n) => n + 1); });
+        on<boolean>("flow_overlay_hud", (open) => { if (open) setFlowOverlaySyncNonce((n) => n + 1); });
+        return () => {
+            disposed = true;
+            stops.forEach((stop) => stop());
+        };
     }, [isMobileLayout]);
 
-    // The Flow window shows the same stats as the panel: send them while it is open.
+    // The Flow window and overlay show the same stats as the panel: send them while open.
     const flowStatsTime = activeTabForDisplay?.stats.time ?? 0;
     useEffect(() => {
         if (!flowOpen || !activeTabForDisplay) return;
         const stats = activeTabForDisplay.stats;
-        emitTo('jl_mode', 'flow_stats', {
+        const payload = {
             tabName: activeTabForDisplay.name || '',
             chars: stats.chars,
             words: stats.words,
@@ -1267,8 +1286,10 @@ export default function App() {
             running: !isPaused,
             speedMetric: settings.speedMetric || 'chars',
             speedTimeframe: settings.speedTimeframe || 'hour',
-        }).catch(() => {});
-    }, [flowOpen, activeTabForDisplay?.id, activeTabForDisplay?.name, activeTabForDisplay?.stats.chars, flowStatsTime, isPaused, settings.speedMetric, settings.speedTimeframe]);
+        };
+        emitTo('jl_mode', 'flow_stats', payload).catch(() => {});
+        emitTo('flow_overlay', 'flow_stats', payload).catch(() => {});
+    }, [flowOpen, flowOverlaySyncNonce, activeTabForDisplay?.id, activeTabForDisplay?.name, activeTabForDisplay?.stats.chars, flowStatsTime, isPaused, settings.speedMetric, settings.speedTimeframe]);
 
     // AI explanations: the reader passes line indices of the active tab.
     const aiTabRef = useRef<{ id: number | null; name: string; lines: string[] }>({ id: null, name: '', lines: [] });
@@ -1290,28 +1311,24 @@ export default function App() {
         window.addEventListener('setsuna:open-ai-panel', onOpen);
         return () => window.removeEventListener('setsuna:open-ai-panel', onOpen);
     }, [openAiPanel]);
-    // The AI features appear as soon as the model is downloaded (desktop only).
+    // The AI features appear as soon as a provider is connected in Settings (desktop only).
     const [aiReady, setAiReady] = useState(false);
+    const { provider: aiProvider, baseUrl: aiBaseUrl, model: aiModel } = readAiConnection(settings);
     useEffect(() => {
         if (isMobileLayout) return;
         let cancelled = false;
         const check = () => {
             fetchAiStatus()
-                .then((status) => { if (!cancelled) setAiReady(aiModelReady(status, settings.aiModel || AI_DEFAULT_MODEL)); })
+                .then((status) => { if (!cancelled) setAiReady(aiConnectionReady(status, { provider: aiProvider, baseUrl: aiBaseUrl, model: aiModel })); })
                 .catch(() => { if (!cancelled) setAiReady(false); });
         };
         check();
-        let unlisten: (() => void) | undefined;
-        listen<{ stage?: string }>('ai://download', (event) => {
-            if (event.payload?.stage === 'done') check();
-        }).then((fn) => { if (cancelled) fn(); else unlisten = fn; });
         window.addEventListener('setsuna:ai-status-changed', check);
         return () => {
             cancelled = true;
-            unlisten?.();
             window.removeEventListener('setsuna:ai-status-changed', check);
         };
-    }, [isMobileLayout, settings.aiModel]);
+    }, [isMobileLayout, aiProvider, aiBaseUrl, aiModel]);
     useEffect(() => { if (!aiReady) setAiPanelOpen(false); }, [aiReady]);
 
     const openJlModeWindow = useCallback(() => {
@@ -1337,7 +1354,10 @@ export default function App() {
         if (lastLine.trim()) {
             localStorage.setItem('setsuna-jl-mode-last-line', lastLine);
         }
-        invoke("open_jl_mode_window", { initialText: lastLine })
+        // Invisible Flow: straight onto the game's text, without its own window.
+        const open = () => invoke("open_jl_mode_window", { initialText: lastLine });
+        if (readOverlayMode().on) resendLastLine();
+        (readOverlayMode().on ? startFlowOverlay().catch(open) : open())
             .then(() => {
                 resendLastLine();
                 window.setTimeout(resendLastLine, 200);
@@ -2992,6 +3012,8 @@ export default function App() {
         }
 
         if (isPausedRef.current && !bypassPause) {
+            // Invisible Flow has to follow the game anyway; the line is not kept or counted.
+            if (readOverlayMode().on) invoke("set_jl_mode_line", { text: cleanText }).catch(() => {});
             triggerFlash();
             return;
         }
@@ -3325,6 +3347,11 @@ export default function App() {
         onViewerTimerSync: (running) => setIsPaused(!running),
         onViewerActivity: () => { lastReadingActivityRef.current = Date.now(); },
         onViewerStreamEnded: (id) => setEndedPromptTabId(id),
+        onRemoteBoardActivity: (id) => {
+            if (activeTabIdRef.current !== id || (subViewByTabRef.current[id] || 'text') !== 'board') {
+                setBoardUnreadByTab((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+            }
+        },
         captureHostScreenshot,
     });
     const handleMergeViewerIntoSaved = useCallback(async (viewerTabId: number, targetTabId: number) => {
@@ -3468,6 +3495,19 @@ export default function App() {
         setTabs,
         allocateTabId,
     });
+    const tabSync = useTabSync({
+        enabled: Boolean(settings.tabAutoSync),
+        dailyAutoBackup: settings.tabAutoSyncDailyBackup !== false,
+        deviceName: settings.tabSyncDeviceName || '',
+        appLanguage: settings.appLanguage === 'en' ? 'en' : 'ru',
+        workspaceHydrated,
+        fallbackRefreshToken: settings.gdriveRefreshToken,
+        tabs,
+        tabsRef,
+        activeTabIdRef,
+        setTabs,
+        allocateTabId,
+    });
     const handleConvertMangaToCbz = useCallback(async (tabId: number): Promise<MangaExportResult | null> => {
         const target = tabsRef.current.find((tab) => tab.id === tabId && tab.mode === "epub");
         const sourcePath = target?.epub?.path?.trim();
@@ -3570,6 +3610,9 @@ export default function App() {
         const visibleTextTabs = tabs.filter((tab) => !tab.archived && (!tab.mode || tab.mode === 'text'));
         if (!target.archived && (!target.mode || target.mode === 'text') && visibleTextTabs.length <= 1) return;
 
+        if (!target.mode || target.mode === 'text') {
+            tabSync.notifyTabDeleted(target.uid);
+        }
         const targetIndex = tabs.findIndex((tab) => tab.id === id);
         const newTabs = tabs.filter((tab) => tab.id !== id);
         setTabs(newTabs);
@@ -4075,6 +4118,77 @@ export default function App() {
 
     // The hooked game was closed: stop the reading timer.
     useHariAutoPause(hari.status, settings.autoPauseOnHariExit !== false, () => setIsPaused(true));
+    // The Flow lookup window has no tab: hand it the screenshot window for "+ 📷" and the tab's Anki deck.
+    usePublishFlowCaptureSource(resolveFlowCaptureSource(activeTab, hari.status));
+    usePublishFlowOverlayTargetExe(activeTab?.hari?.enabled ? activeTab.hari.exePath : null);
+    usePublishFlowAnkiDeck(activeTab?.ankiDeck);
+
+    const flowTabContext = useMemo(() => {
+        if (!flowOpen || !activeTab) return null;
+        const allLines = activeTab.lines || [];
+        const recentLines = allLines
+            .slice(-250)
+            .map((line) => removeGarbageTags(line || '').trim())
+            .filter(Boolean);
+        return {
+            tabId: activeTab.id,
+            tabUid: activeTab.uid || '',
+            tabName: activeTab.name || '',
+            ankiDeck: activeTab.ankiDeck || '',
+            defaultAnkiDeck: settings.ankiDeck || '',
+            hariState: hari.status.tabId === activeTab.id ? hari.status.state : 'disabled',
+            hariExeName: hari.status.tabId === activeTab.id ? (hari.status.exeName || '') : '',
+            boardNotes: activeTab.boardNotes || [],
+            recentLines,
+            totalLineCount: allLines.length,
+            authorName: sharedReading.profile.name,
+            authorColor: sharedReading.profile.color,
+            aiReady,
+        };
+    }, [
+        flowOpen,
+        flowOverlaySyncNonce,
+        activeTab,
+        settings.ankiDeck,
+        hari.status.tabId,
+        hari.status.state,
+        hari.status.exeName,
+        sharedReading.profile.name,
+        sharedReading.profile.color,
+        aiReady,
+    ]);
+    usePublishFlowTabContext(flowOpen, flowTabContext);
+
+    // Actions sent back from the in-game Flow overlay HUD (switch tab deck, edit board notes, open AI settings).
+    useEffect(() => {
+        if (isMobileLayout) return;
+        let disposed = false;
+        let stop: UnlistenFn | undefined;
+        listen<
+            | { type: 'set-tab-deck'; tabId: number; deck: string | null }
+            | { type: 'upsert-board-note'; tabId: number; note: TabBoardNote }
+            | { type: 'delete-board-note'; tabId: number; noteId: string }
+            | { type: 'open-main'; openAiSettings?: boolean }
+        >('setsuna://flow-action', ({ payload }) => {
+            if (!payload || typeof payload !== 'object') return;
+            if (payload.type === 'set-tab-deck') {
+                const deck = typeof payload.deck === 'string' && payload.deck.trim() ? payload.deck.trim() : null;
+                setTabs((prev) => prev.map((t) => (t.id === payload.tabId ? { ...t, ankiDeck: deck } : t)));
+            } else if (payload.type === 'upsert-board-note') {
+                sharedReading.upsertBoardNote(payload.tabId, payload.note);
+            } else if (payload.type === 'delete-board-note') {
+                sharedReading.deleteBoardNote(payload.tabId, payload.noteId);
+            } else if (payload.type === 'open-main' && payload.openAiSettings) {
+                openSettingsPanel('ai');
+            }
+        })
+            .then((fn) => { if (disposed) fn(); else stop = fn; })
+            .catch(() => {});
+        return () => {
+            disposed = true;
+            stop?.();
+        };
+    }, [isMobileLayout, openSettingsPanel, sharedReading.upsertBoardNote, sharedReading.deleteBoardNote]);
 
     const openHariModal = useCallback((tabId?: number) => {
         setHariModalTabId(typeof tabId === 'number' ? tabId : activeTabIdRef.current);
@@ -4749,12 +4863,14 @@ export default function App() {
                         binding={modalTab?.hari}
                         captureSource={modalTab?.captureSource}
                         status={hari.status}
-                        downloadProgress={hari.downloadProgress}
                         onSave={hari.saveTabHari}
-                        onSetAgentDir={hari.setAgentDir}
-                        onInstallEngine={hari.installEngine}
                         onUpdateScripts={hari.updateScripts}
                         onClearLogs={hari.clearLogs}
+                        autoSyncScripts={hari.autoSyncScripts}
+                        onToggleAutoSyncScripts={hari.setAutoSyncScripts}
+                        onCheckScriptsUpdate={hari.checkScriptsUpdate}
+                        lastScriptsUpdate={hari.lastScriptsUpdate}
+                        onDismissScriptsUpdate={hari.dismissScriptsUpdate}
                     />
                 );
             })()}
@@ -5176,6 +5292,20 @@ export default function App() {
                         onOpenPlayerWorkspace={openPlayerWorkspace}
                         onCheckForUpdates={checkForUpdates}
                         updateChecking={isCheckingUpdate}
+                        tabSubView={activeTab ? (subViewByTab[activeTab.id] || 'text') : 'text'}
+                        onSetTabSubView={(next: TabSubView) => {
+                            if (!activeTab) return;
+                            setSubViewByTab((prev) => ({ ...prev, [activeTab.id]: next }));
+                            if (next === 'board') {
+                                setBoardUnreadByTab((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+                            }
+                        }}
+                        boardUnread={Boolean(activeTab && boardUnreadByTab[activeTab.id])}
+                        sharedProfile={sharedReading.profile}
+                        onUpdateSharedProfile={sharedReading.updateProfile}
+                        onUpsertBoardNote={sharedReading.upsertBoardNote}
+                        onDeleteBoardNote={sharedReading.deleteBoardNote}
+                        tabSync={tabSync}
                     />
                 ) : (
                 <>
@@ -5239,11 +5369,25 @@ export default function App() {
                         else openJlModeWindow();
                     }}
                     aiAvailable={aiReady && !isMobileLayout}
+                    tabSync={tabSync}
+                    openCloudSettings={() => openSettingsPanel('cloud-main')}
                     aiOpen={aiPanelOpen}
                     toggleAi={() => (aiPanelOpen ? setAiPanelOpen(false) : openAiPanel())}
                     clearAll={clearAll}
                     openHome={() => setActiveWorkspace("hub")}
                     openSettings={() => openSettingsPanel()}
+                    tabSubView={activeTab ? (subViewByTab[activeTab.id] || 'text') : 'text'}
+                    onToggleBoard={() => {
+                        if (!activeTab) return;
+                        const cur = subViewByTab[activeTab.id] || 'text';
+                        const next: TabSubView = cur === 'board' ? 'text' : 'board';
+                        setSubViewByTab((prev) => ({ ...prev, [activeTab.id]: next }));
+                        if (next === 'board') {
+                            setBoardUnreadByTab((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+                        }
+                    }}
+                    boardCount={activeTab?.boardNotes?.length || 0}
+                    boardUnread={Boolean(activeTab && boardUnreadByTab[activeTab.id])}
                     lookupOpen={lookupStack.length > 0}
                     closeLookup={closeLookupStack}
                     escMenuBlocked={isSearchOpen || isSettingsOpen || isCaptureSourcePickerOpen || hariModalTabId !== null || Boolean(updateDialog)}
@@ -5272,6 +5416,18 @@ export default function App() {
                     );
                 })()}
                 <main ref={mainContentRef} className="main-content" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+                    {activeTab && (subViewByTab[activeTab.id] || 'text') === 'board' ? (
+                        <TabBoardView
+                            tab={activeTab}
+                            isEn={settings.appLanguage === 'en'}
+                            profile={sharedReading.profile}
+                            sharedStatus={sharedReading.status[activeTab.id]}
+                            onUpdateProfile={sharedReading.updateProfile}
+                            onUpsertNote={sharedReading.upsertBoardNote}
+                            onDeleteNote={sharedReading.deleteBoardNote}
+                            onSwitchToText={() => setSubViewByTab((prev) => ({ ...prev, [activeTab.id]: 'text' }))}
+                        />
+                    ) : (
                     <TextContainer
                         contentKey={activeTab?.id ?? activeTabId}
                         lines={activeTab?.lines || EMPTY_LINES}
@@ -5298,6 +5454,7 @@ export default function App() {
                         onLookupToken={touchActive ? runSentenceTokenLookup : undefined}
                         lookupActive={touchActive && lookupStack.length > 0}
                     />
+                    )}
                 </main>
 
                 <StatsPanel
@@ -5313,6 +5470,7 @@ export default function App() {
                     position="top-right" /* the docked bottom bar was removed; the floating panel is the only layout */
                     speedMetric={settings.speedMetric}
                     speedTimeframe={settings.speedTimeframe}
+                    lookupHotkey={settings.lookupHotkey}
                     language={settings.appLanguage}
                     textOrientation={settings.textOrientation}
                     tabId={activeTab?.id ?? null}
@@ -5350,6 +5508,25 @@ export default function App() {
                     onCheckForUpdates={checkForUpdates}
                     updateChecking={isCheckingUpdate}
                     initialSection={settingsInitialSection}
+                    tabSync={tabSync}
+                />
+
+                <TabSyncConflictModal
+                    open={tabSync.conflictModalOpen}
+                    conflicts={tabSync.conflicts}
+                    resolving={tabSync.resolvingConflicts}
+                    language={settings.appLanguage === 'en' ? 'en' : 'ru'}
+                    onResolve={tabSync.resolveConflicts}
+                    onClose={() => tabSync.setConflictModalOpen(false)}
+                />
+
+                <TabSyncSnapshotsModal
+                    open={tabSync.snapshotsModalOpen}
+                    language={settings.appLanguage === 'en' ? 'en' : 'ru'}
+                    listSnapshots={tabSync.listSnapshots}
+                    restoreSnapshot={tabSync.restoreSnapshot}
+                    deleteSnapshot={tabSync.deleteSnapshot}
+                    onClose={() => tabSync.setSnapshotsModalOpen(false)}
                 />
 
                 {resolvedWorkspace !== "hub" && (

@@ -25,6 +25,7 @@ import { usePresence } from '../utils/presence';
 import './MobileShell.css';
 import { getTranslator } from '../utils/i18n';
 import TextContainer from './TextContainer';
+import TabBoardView from '../features/board/TabBoardView';
 import EpubWorkspace from '../features/epub/EpubWorkspace';
 import StatsPanel from './StatsPanel';
 import { invoke } from '@tauri-apps/api/core';
@@ -70,6 +71,7 @@ import { openMobileDictionaryPicker } from '../utils/mobileFiles';
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from '../utils/mobileBack';
 import SettingsFeedback from './Settings/SettingsFeedback';
 import { sharedBadge, sharedBadgeClass } from './sharedLiveBadge';
+import { TabSyncBadge } from '../features/tab-sync/TabSyncModals';
 import CoachTour from '../features/onboarding/CoachTour';
 import TourHelpButton from '../features/onboarding/TourHelpButton';
 import { mobileSettingsTips, mobileTabsTips } from '../features/onboarding/mobileGuides';
@@ -434,6 +436,14 @@ export const MobileLayout = ({
     onOpenPlayerWorkspace,
     onCheckForUpdates,
     updateChecking,
+    tabSubView,
+    onSetTabSubView,
+    boardUnread,
+    sharedProfile,
+    onUpdateSharedProfile,
+    onUpsertBoardNote,
+    onDeleteBoardNote,
+    tabSync,
 }: any) => {
     const t = getTranslator(settings?.appLanguage || 'ru');
     const [activeMobileView, setActiveMobileView] = useState<'text' | 'lookup'>('text');
@@ -1537,6 +1547,23 @@ export const MobileLayout = ({
                     })()}
                     <span className="m-island-meta">{(stats.chars || 0).toLocaleString('ru-RU')}</span>
                 </button>
+                {(!activeTab?.mode || activeTab.mode === 'text') && (
+                    <button
+                        type="button"
+                        className={`m-board-toggle${tabSubView === 'board' ? ' is-active' : ''}`}
+                        onClick={() => onSetTabSubView?.(tabSubView === 'board' ? 'text' : 'board')}
+                        aria-pressed={tabSubView === 'board'}
+                        title={isEn ? 'Grammar & notes board' : 'Доска грамматики и заметок'}
+                    >
+                        <span>{isEn ? 'Board' : 'Доска'}</span>
+                        {(activeTab?.boardNotes?.length || 0) > 0 && (
+                            <span className="reader-island-board-badge">{activeTab.boardNotes.length}</span>
+                        )}
+                        {boardUnread && tabSubView !== 'board' && (
+                            <span className="reader-island-board-unread" aria-hidden="true" />
+                        )}
+                    </button>
+                )}
                 <button
                     type="button"
                     className={`m-source m-source-${sourceState}`}
@@ -1596,6 +1623,18 @@ export const MobileLayout = ({
                         onOpenCloudSettings={onOpenCloudSettings}
                         onUpdateSettings={(patch) => updateSettings({ ...settings, ...patch })}
                         onLookupToken={(token: string, sentence: string, cursor: number, boundaries?: number[], lemma?: string) => onLookupSentenceToken?.(token, sentence, cursor, boundaries, lemma)}
+                    />
+                ) : tabSubView === 'board' && activeTab && (!activeTab.mode || activeTab.mode === 'text') ? (
+                    <TabBoardView
+                        tab={activeTab}
+                        isEn={isEn}
+                        isMobile={true}
+                        profile={sharedProfile}
+                        sharedStatus={sharedStatus?.[activeTab.id]}
+                        onUpdateProfile={onUpdateSharedProfile}
+                        onUpsertNote={onUpsertBoardNote}
+                        onDeleteNote={onDeleteBoardNote}
+                        onSwitchToText={() => onSetTabSubView?.('text')}
                     />
                 ) : activeTab?.shared || activeTab?.lines?.length ? (
                     <>
@@ -1748,6 +1787,16 @@ export const MobileLayout = ({
                                                 })()}
                                                 <span className="m-tab-meta">{(tab.stats?.chars || 0).toLocaleString('ru-RU')}</span>
                                             </button>
+                                            <TabSyncBadge
+                                                badge={tabSync?.getTabBadge?.(tab)}
+                                                language={isEn ? 'en' : 'ru'}
+                                                onClick={() => {
+                                                    const b = tabSync?.getTabBadge?.(tab);
+                                                    if (b?.state === 'conflict') { setTabsOpen(false); tabSync.setConflictModalOpen(true); }
+                                                    else if (b?.state === 'error' || b?.state === 'disconnected') { setTabsOpen(false); openSettingsPage('drive'); }
+                                                    else void tabSync?.syncNow?.({ openConflictsOnDetect: true });
+                                                }}
+                                            />
                                             <button
                                                 type="button"
                                                 className="m-tab-icon-btn"
@@ -1795,6 +1844,16 @@ export const MobileLayout = ({
                                                     <span className="m-tab-name">{tab.name || t('tabs.defaultName')}</span>
                                                     <span className="m-tab-meta">{(tab.stats?.chars || 0).toLocaleString('ru-RU')}</span>
                                                 </button>
+                                                <TabSyncBadge
+                                                    badge={tabSync?.getTabBadge?.(tab)}
+                                                    language={isEn ? 'en' : 'ru'}
+                                                    onClick={() => {
+                                                        const b = tabSync?.getTabBadge?.(tab);
+                                                        if (b?.state === 'conflict') { setTabsOpen(false); tabSync.setConflictModalOpen(true); }
+                                                        else if (b?.state === 'error' || b?.state === 'disconnected') { setTabsOpen(false); openSettingsPage('drive'); }
+                                                        else void tabSync?.syncNow?.({ openConflictsOnDetect: true });
+                                                    }}
+                                                />
                                                 <button type="button" className="m-tab-icon-btn" aria-label={isEn ? 'Restore tab' : 'Восстановить'} onClick={() => onUnarchiveTab?.(tab.id)}>↩</button>
                                                 <button type="button" className="m-tab-close" aria-label={isEn ? 'Delete tab' : 'Удалить'} onClick={() => closeTab(tab.id)}>×</button>
                                             </div>

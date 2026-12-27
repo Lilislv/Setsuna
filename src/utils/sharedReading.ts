@@ -1,5 +1,6 @@
 import { getRelaySockets, joinRoom, type Room } from "trystero/nostr";
 import type { Tab, TabStats } from "./constants";
+import { sanitizeBoardNote, type TabBoardNote } from "../features/board/boardTypes";
 
 // Shared reading, peer to peer: the host's Setsuna holds the room. Viewers
 // connect straight to it over WebRTC. To find each other both sides announce
@@ -93,7 +94,11 @@ export type RoomMessage =
     /** Viewer → host: "introduce yourself again" (the first hello may be lost). */
     | { t: "hello-req" }
     /** Host → viewers heartbeat, so a silent host reads as away. */
-    | { t: "ping"; at: number };
+    | { t: "ping"; at: number }
+    /** Shared grammar/notes board sync (bidirectional: host ↔ viewers). */
+    | { t: "board-snapshot"; notes: TabBoardNote[] }
+    | { t: "board-upsert"; note: TabBoardNote }
+    | { t: "board-delete"; id: string };
 
 export type RoomConnection = "connecting" | "live" | "offline" | "ended";
 
@@ -470,7 +475,7 @@ export class HostRoom {
         code: string,
         private readonly handlers: {
             /** What a newly connected viewer gets: the text already broadcast. */
-            snapshot: () => { title: string; lines: string[] };
+            snapshot: () => { title: string; lines: string[]; boardNotes?: TabBoardNote[] };
             originUid: string;
             profile: SharedProfile;
             timerRunning: boolean;
@@ -480,6 +485,8 @@ export class HostRoom {
             onViewers: (count: number) => void;
             onMembers?: (members: RoomMember[]) => void;
             onSpotlight?: (spotlight: RoomSpotlight) => void;
+            onBoardUpsert?: (note: TabBoardNote) => void;
+            onBoardDelete?: (id: string) => void;
             onCaptureScreenshot?: () => Promise<string | null>;
             onRelayStats?: (stats: { open: number; total: number }) => void;
             /** Why the room can't work ("" once it does). */
@@ -546,6 +553,24 @@ export class HostRoom {
                     byColor: relayed.byColor,
                     at: Date.now(),
                 });
+            } else if (message.t === "board-upsert") {
+                const clean = sanitizeBoardNote(message.note);
+                if (!clean) return;
+                const sender = this.viewerMeta.get(context.peerId);
+                const stamped: TabBoardNote = sender
+                    ? {
+                          ...clean,
+                          authorName: clean.authorName || sender.name,
+                          authorColor: clean.authorColor || sender.color,
+                      }
+                    : clean;
+                this.handlers.onBoardUpsert?.(stamped);
+                this.broadcast({ t: "board-upsert", note: stamped });
+            } else if (message.t === "board-delete") {
+                const noteId = typeof message.id === "string" ? message.id.trim() : "";
+                if (!noteId) return;
+                this.handlers.onBoardDelete?.(noteId);
+                this.broadcast({ t: "board-delete", id: noteId });
             } else if (message.t === "shot-req") {
                 if (!this.shareScreenshots || !this.handlers.onCaptureScreenshot) {
                     this.send({ t: "shot-err", reqId: message.reqId, reason: "disabled" }, context.peerId);
@@ -621,7 +646,7 @@ export class HostRoom {
                 activity: "reading",
             });
         }
-        const { title, lines } = this.handlers.snapshot();
+        const { title, lines, boardNotes } = this.handlers.snapshot();
         this.send(
             {
                 t: "hello",
@@ -636,6 +661,9 @@ export class HostRoom {
             peerId,
         );
         snapshotMessages(title, lines).forEach((message) => this.send(message, peerId));
+        if (boardNotes && boardNotes.length > 0) {
+            this.send({ t: "board-snapshot", notes: boardNotes }, peerId);
+        }
         this.presence();
     }
 
@@ -709,6 +737,14 @@ export class HostRoom {
             byColor: spotlight.byColor,
         });
         this.handlers.onSpotlight?.({ ...spotlight, at: Date.now() });
+    }
+
+    broadcastBoardUpsert(note: TabBoardNote) {
+        this.broadcast({ t: "board-upsert", note });
+    }
+
+    broadcastBoardDelete(id: string) {
+        this.broadcast({ t: "board-delete", id });
     }
 
     broadcast(message: RoomMessage) {
@@ -939,6 +975,18 @@ export class ViewerRoom {
                 },
                 this.hostId,
             );
+        }
+    }
+
+    sendBoardUpsert(note: TabBoardNote) {
+        if (!this.closed && this.hostId) {
+            this.send({ t: "board-upsert", note }, this.hostId);
+        }
+    }
+
+    sendBoardDelete(id: string) {
+        if (!this.closed && this.hostId) {
+            this.send({ t: "board-delete", id }, this.hostId);
         }
     }
 

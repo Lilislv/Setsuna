@@ -28,6 +28,7 @@ import {
     type GooglePkceSession,
 } from '../../utils/gdrive';
 import type { AppSettings } from '../SettingsModal';
+import type { TabSyncController } from '../../features/tab-sync/useTabSync';
 import './SettingsCloud.css';
 
 type PickerTab = { id: string | number; name?: string; lines?: unknown[]; status?: string; archived?: boolean };
@@ -109,6 +110,7 @@ interface SettingsCloudProps {
     syncDictionaries: () => Promise<void>;
     highlightedSection: string | null;
     isOpen: boolean;
+    tabSync?: TabSyncController;
 }
 
 interface OAuthServerStart {
@@ -197,6 +199,22 @@ const text = {
         phaseConnecting: 'Подключение к Google Drive…',
         phaseRetrying: 'Повторное подключение к Google Drive…',
         phaseValidating: 'Проверка и установка базы словарей…',
+        autoSyncTitle: 'Автосинхронизация вкладок',
+        autoSyncHint: 'Как в EPUB-ридере: вкладки, статистика, Доска грамматики, колода Anki и скрипт Hari синхронизируются между устройствами автоматически. Перед заменой сохраняется локальный снимок; при расхождении откроется окно выбора версии.',
+        autoSyncEnable: 'Включить автосинхронизацию вкладок',
+        autoSyncEnableHint: 'Запускается при открытии, возврате в окно и через 15 сек после чтения. Удаление на другом ПК переносит вкладку в архив, не стирая её.',
+        autoSyncDeviceLabel: 'Имя этого устройства',
+        autoSyncDevicePlaceholder: 'Например: Ноут или ПК',
+        autoSyncDailyBackup: 'Ежедневный автобэкап в архив Drive',
+        autoSyncDailyBackupHint: 'Сохраняет до 7 последних автобэкапов в архиве (ручные бэкапы не трогает).',
+        autoSyncNow: 'Синхронизировать сейчас',
+        autoSyncSyncing: 'Синхронизация…',
+        autoSyncSnapshots: 'Автоснимки (откат)',
+        autoSyncConflicts: (count: number) => `Нужен выбор версии для ${count} вкл.`,
+        autoSyncResolveBtn: 'Выбрать версии',
+        autoSyncSynced: (time: string, count: number) => `Синхронизировано ${time} · в облаке вкладок: ${count}`,
+        autoSyncReady: 'Включено — ожидание первой синхронизации',
+        autoBackupBadge: 'Авто',
     },
     en: {
         privateStorage: 'Private Setsuna backups',
@@ -263,6 +281,22 @@ const text = {
         phaseConnecting: 'Connecting to Google Drive…',
         phaseRetrying: 'Reconnecting to Google Drive…',
         phaseValidating: 'Checking and installing dictionary database…',
+        autoSyncTitle: 'Automatic tab sync',
+        autoSyncHint: 'Just like EPUB sync: tabs, stats, Grammar Board, Anki deck, and Hari script sync automatically across devices. Local safety snapshots are saved before any overwrite, and conflicts always let you pick which version to keep.',
+        autoSyncEnable: 'Enable automatic tab sync',
+        autoSyncEnableHint: 'Syncs on launch, window focus, and 15s after reading. Deleting on another PC archives this device’s copy instead of erasing it.',
+        autoSyncDeviceLabel: 'This device name',
+        autoSyncDevicePlaceholder: 'e.g. Laptop or PC',
+        autoSyncDailyBackup: 'Daily automatic backup in Drive archive',
+        autoSyncDailyBackupHint: 'Keeps the latest 7 auto-backups in the archive without touching manual backups.',
+        autoSyncNow: 'Sync now',
+        autoSyncSyncing: 'Syncing…',
+        autoSyncSnapshots: 'Safety snapshots',
+        autoSyncConflicts: (count: number) => `${count} tab conflict(s) need your choice`,
+        autoSyncResolveBtn: 'Resolve conflicts',
+        autoSyncSynced: (time: string, count: number) => `Synced ${time} · ${count} cloud tabs`,
+        autoSyncReady: 'Enabled — waiting for first sync',
+        autoBackupBadge: 'Auto',
     },
 };
 
@@ -298,6 +332,7 @@ export default function SettingsCloud({
     syncDictionaries,
     highlightedSection,
     isOpen,
+    tabSync,
 }: SettingsCloudProps) {
     const t = text[settings.appLanguage === 'en' ? 'en' : 'ru'];
     const [refreshToken, setRefreshToken] = useState('');
@@ -473,6 +508,9 @@ export default function SettingsCloud({
             setManualCallback('');
             pkceRef.current = null;
             await refreshDriveData(tokenData.access_token);
+            if (settings.tabAutoSync) {
+                void tabSync?.syncNow({ openConflictsOnDetect: true });
+            }
         } catch (error: any) {
             setErrorStatus(error);
         } finally {
@@ -772,6 +810,96 @@ export default function SettingsCloud({
                         <div className="drive-quota-track" aria-label={`${quotaPercent.toFixed(0)}%`}><span style={{ width: `${quotaPercent}%` }} /></div>
                     </section>
 
+                    {tabSync && (
+                        <section id="cloud-autosync" className="drive-section drive-autosync-card">
+                            <div className="drive-section-heading">
+                                <div><h3>{t.autoSyncTitle}</h3><p>{t.autoSyncHint}</p></div>
+                            </div>
+                            <label className={`drive-settings-toggle${settings.tabAutoSync ? ' is-checked' : ''}`}>
+                                <input
+                                    type="checkbox"
+                                    checked={Boolean(settings.tabAutoSync)}
+                                    onChange={(event) => updateSetting('tabAutoSync', event.target.checked)}
+                                />
+                                <span><strong>{t.autoSyncEnable}</strong><small>{t.autoSyncEnableHint}</small></span>
+                            </label>
+
+                            {settings.tabAutoSync && (
+                                <>
+                                    <div className="drive-autosync-row">
+                                        <div className="drive-autosync-device">
+                                            <label htmlFor="tab-sync-device-name">{t.autoSyncDeviceLabel}</label>
+                                            <input
+                                                id="tab-sync-device-name"
+                                                type="text"
+                                                className="modern-input"
+                                                maxLength={32}
+                                                value={settings.tabSyncDeviceName || ''}
+                                                placeholder={t.autoSyncDevicePlaceholder}
+                                                onChange={(event) => updateSetting('tabSyncDeviceName', event.target.value)}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <label className={`drive-settings-toggle${settings.tabAutoSyncDailyBackup !== false ? ' is-checked' : ''}`}>
+                                        <input
+                                            type="checkbox"
+                                            checked={settings.tabAutoSyncDailyBackup !== false}
+                                            onChange={(event) => updateSetting('tabAutoSyncDailyBackup', event.target.checked)}
+                                        />
+                                        <span><strong>{t.autoSyncDailyBackup}</strong><small>{t.autoSyncDailyBackupHint}</small></span>
+                                    </label>
+
+                                    <div className={`drive-autosync-status${tabSync.conflicts.length > 0 ? ' is-conflict' : tabSync.status === 'error' ? ' is-error' : ''}`}>
+                                        <span>
+                                            {tabSync.conflicts.length > 0
+                                                ? t.autoSyncConflicts(tabSync.conflicts.length)
+                                                : tabSync.status === 'syncing'
+                                                    ? t.autoSyncSyncing
+                                                    : tabSync.status === 'error' && tabSync.error
+                                                        ? tabSync.error
+                                                        : tabSync.lastSyncedAt
+                                                            ? t.autoSyncSynced(
+                                                                new Date(tabSync.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                                                                tabSync.syncedCount,
+                                                            )
+                                                            : t.autoSyncReady}
+                                        </span>
+                                        {tabSync.conflicts.length > 0 && (
+                                            <button
+                                                type="button"
+                                                className="btn-primary"
+                                                onClick={() => tabSync.setConflictModalOpen(true)}
+                                            >
+                                                {t.autoSyncResolveBtn}
+                                            </button>
+                                        )}
+                                    </div>
+                                </>
+                            )}
+
+                            <div className="drive-autosync-actions">
+                                {settings.tabAutoSync && (
+                                    <button
+                                        type="button"
+                                        className="btn-primary"
+                                        disabled={tabSync.status === 'syncing' || tabSync.resolvingConflicts}
+                                        onClick={() => void tabSync.syncNow({ openConflictsOnDetect: true })}
+                                    >
+                                        {tabSync.status === 'syncing' ? t.autoSyncSyncing : t.autoSyncNow}
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    className="btn-secondary"
+                                    onClick={() => tabSync.setSnapshotsModalOpen(true)}
+                                >
+                                    {t.autoSyncSnapshots}
+                                </button>
+                            </div>
+                        </section>
+                    )}
+
                     <section id="cloud-backup" className="drive-section">
                         <div className="drive-section-heading"><div><h3>{t.backupTitle}</h3><p>{t.backupHint}</p></div></div>
                         <label className={`drive-settings-toggle${includeSettings ? ' is-checked' : ''}`}>
@@ -790,7 +918,15 @@ export default function SettingsCloud({
                             {backups.length === 0 && <div className="drive-empty">{t.noBackups}</div>}
                             {backups.map((backup) => (
                                 <div className={`drive-backup-row ${openedBackupFile?.id === backup.id ? 'is-selected' : ''}`} key={backup.id}>
-                                    <div><strong>{new Date(backup.createdTime || backup.modifiedTime || Date.now()).toLocaleString()}</strong><span>{formatBytes(backup.size)} · {backup.appProperties?.platform || (backup.name.startsWith('txthk_backup_') ? t.legacy : 'Setsuna')}</span></div>
+                                    <div>
+                                        <strong>
+                                            {new Date(backup.createdTime || backup.modifiedTime || Date.now()).toLocaleString()}
+                                            {(backup.appProperties?.setsunaAutoBackup === '1' || backup.name.startsWith('setsuna_backup_auto_')) && (
+                                                <span className="drive-auto-badge">{t.autoBackupBadge}</span>
+                                            )}
+                                        </strong>
+                                        <span>{formatBytes(backup.size)} · {backup.appProperties?.platform || (backup.name.startsWith('txthk_backup_') ? t.legacy : 'Setsuna')}</span>
+                                    </div>
                                     <div className="drive-row-actions"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void openBackup(backup)}>{openingBackupId === backup.id ? t.openingBackup : t.inspect}</button><button type="button" className="drive-icon-danger" disabled={busy} onClick={() => void deleteBackup(backup)} title={t.delete} aria-label={t.delete}>×</button></div>
                                 </div>
                             ))}

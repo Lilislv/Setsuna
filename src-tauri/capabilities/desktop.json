@@ -8,6 +8,7 @@
   "windows": [
     "main",
     "jl_mode",
+    "flow_overlay",
     "jl_lookup",
     "lookup_*"
   ],

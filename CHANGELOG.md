@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.6.5 - 2026-12-27
+
+Внутренняя версия обновления: `9` (`0.6.5` для Tauri updater).
+
+### Русский
+
+#### Автосинхронизация вкладок с Google Drive
+- **Умный пофайловый автосинк (как в EPUB):** вкладки текстхукера, статистика, статус, архив, Доска грамматики, колода Anki и привязка `Hari` синхронизируются между ПК и ноутбуком автоматически (манифест `setsuna_tabs_sync.json` + по одному сжатому `.json.gz` на вкладку).
+- **3-way конфликты и первый перенос:** при первом совпадении вкладок или одновременных правках на двух устройствах открывается окно выбора версии (с превью последних строк, счётчиками и массовыми кнопками «Везде из облака» / «Везде с этого ПК» / «Оставить обе»).
+- **Тройная защита данных:** локальные сжатые **Автоснимки (откат)** перед каждой перезаписью или архивацией (хранятся последние 30 снимков), ежедневные автобэкапы в архив Google Drive (до 7 штук, ручные не трогаются), перенос в архив вместо молчаливого удаления с другого ПК и защита от случайного обнуления вкладки.
+- **Индикаторы в интерфейсе:** облачко/конфликт в верхней панели и по-вкладочные иконки статуса (синхронизировано / ждёт отправки / синхронизируется / конфликт / ошибка) на каждой вкладке в списке на ПК и на телефоне.
+
+#### Hari (針) — встроенный нативный хукер ВН
+- **Встроенный Frida-движок (`hari-engine`):** прямой захват текста из игр без сторонних приложений, Electron и WebSocket; контекстуальная привязка `.exe` + скрипта на каждую вкладку и выбор окна перетягиванием прицела.
+- **Умный автосинк новых скриптов:** фоновая проверка обновлений `0xDC00/scripts` и `Lilislv/sdfdsfs` через GitHub SHA + ETag (`304 Not Modified`, без лишнего трафика и нагрузки), с переключателем «Авто» и живым обновлением списка.
+- Автопауза таймера, когда Hari теряет процесс игры, и отображение последнего использованного источника в верхней панели вкладки.
+
+#### Бесшовный Flow и игровой оверлей
+- **Невидимый Flow поверх текста игры** с нативным локатором текста (`text-locator`), автоматическим подключением при запуске игры и запоминанием позиции/размера окна.
+- **Игровой оверлей в стиле Shift+Tab:** таймер чтения, окно активной вкладки с лукапом и подсветкой слова, ИИ-панель, Доска грамматики, смена колоды Anki, регулировка прозрачности, запоминание открытых окон по вкладкам, кастомный кейбинд + отдельный бинд для конкретного окна и визуализация привязки текста.
+- **Дополнительный OCR экрана/области:** опциональный слой с янтарной подсветкой (без записи в историю, режимы Постоянно / Toggle / При удержании, встроенный Mokuro GPU или Windows OCR).
+- Исправлен критичный баг режима Flow с отправкой карточек Anki в общую колоду вместо колоды активной вкладки, починена кнопка «+📷», белая полоса сверху, баг Alt+Tab и поиск верхних абзацев.
+
+#### Доска грамматики, ИИ-помощник и удобство чтения
+- **Доска грамматики и заметок:** отдельная подвкладка «Доска» в каждой вкладке с категориями, закреплением, лукапом и живой кооп-синхронизацией с подписью автора.
+- **ИИ-объяснения через API-ключ:** поддержка OpenRouter, OpenAI, Gemini, Anthropic и кастомного OpenAI-совместимого эндпоинта (взамен тяжёлой локальной LLM).
+- **Закрепление верхней панели** кнопкой-булавкой (с автоматическим верхним отступом текста) и **«эффект фонарика» на статистике** — при приближении мыши карточка плавно становится прозрачной вокруг курсора и пропускает `Shift`-лукап прямо сквозь себя.
+- **Windows:** исполняемый файл переименован в `setsuna-reader.exe` (Discord больше не путает с *I Am Setsuna*; ярлык остаётся *Setsuna*).
+
+#### Словари, Anki, Читалка и Мобильная версия
+- **Потоковый импорт бэкапов базы Yomitan (`.json` / Dexie):** восстановлен и переписан с постоянным расходом RAM — базы на `1+ ГБ` (790k+ статей) импортируются без ошибки `string or blob too big` на ПК и Android.
+- **Канал обновлений (Стабильный / Нестабильный)** в Настройки → Обновления, опция скрытия предупреждения об отсутствии озвучки в карточках Anki, автовосстановление прерванных индексов словаря при запуске.
+- **Читалка и мобильная версия:** каталог бесплатных книг в 1 клик, плавные переходы глав в прокрутке, настройка Mokuro в 1 клик, интерактивные подсказки-туры, совместное чтение v2, автопоиск источников по локальной сети, улучшенный сенсорный режим и сниженная нагрузка CPU в простое.
+
+---
+
+### English
+
+#### Automatic Google Drive Tab Sync
+- **Per-tab gzipped Drive sync (like EPUB sync):** texthooker tabs, reading stats, statuses, archive, Grammar Board, Anki deck, and Hari script/exe bindings sync automatically across PC and laptop (`setsuna_tabs_sync.json` manifest + per-tab `.json.gz` payloads).
+- **3-way conflict resolution & first-time migration:** whenever matching tabs differ on first sync or diverge offline, a side-by-side Conflict Resolver opens (showing line/char/time stats, last 3 lines, device names, and bulk Cloud / Local / Keep Both actions).
+- **Three-layer safety:** automatic local compressed **Safety Snapshots** before every overwrite or archive (30-snapshot ring buffer with 1-click rollback), rolling daily auto-backups in Google Drive Archive (latest 7 kept; manual backups untouched), remote deletions archived safely instead of hard-deleted, and accidental empty-wipe protection.
+- **Live UI indicators:** top-bar sync/conflict pill plus per-tab status icons (synced / pending / syncing / conflict / error) on every active and archived tab row on both desktop and mobile.
+
+#### Hari (針) Built-In Native VN Hooker
+- **Bundled Frida engine (`hari-engine`):** direct VN text hooking with no external Agent/Node/WebSocket setup, per-tab `.exe` + script bindings, and crosshair drag-and-drop window picking.
+- **Smart script auto-sync:** lightweight background checks against `0xDC00/scripts` and `Lilislv/sdfdsfs` via GitHub commit SHA + ETag (`304 Not Modified`, zero rate-limit waste or redundant downloads) with an `Auto` toggle and live script list reload.
+- Automatic timer pause when Hari loses the game window and last-used hook source shown in the top bar.
+
+#### Seamless Flow & In-Game Overlay
+- **Invisible Flow over game text** powered by native `text-locator`, with automatic attach on game launch and persistent window geometry.
+- **Steam-style Shift+Tab in-game overlay:** reading timer, full active-tab reader with word lookup & highlight, AI panel, Grammar Board, Anki deck switcher, opacity controls, per-tab HUD window persistence, global + per-window keybinds, and live text-binding visualizer.
+- **Optional extra screen/region OCR layer:** amber lookup-only highlights (never written to history; Always / Toggle / Hold modes; built-in Mokuro GPU or Windows OCR).
+- Fixed critical Flow bug sending Anki cards to the global deck instead of the active tab's deck, fixed `+📷` screenshot cards, top white flash, Alt+Tab overlay ghosting, and missed top paragraphs.
+
+#### Grammar Board, API AI Assistant & Reader QoL
+- **Per-tab Grammar & Notes Board:** dedicated Board sub-tab with categories, pinning, dictionary lookup, and live co-op sync with author signatures.
+- **API-based AI explanations:** supports OpenRouter, OpenAI, Gemini, Anthropic, and custom OpenAI-compatible endpoints (replacing the heavy local LLM).
+- **Pin top reader bar** (persisted toggle with automatic top text padding) and **StatsPanel radial flashlight fade + lookup pass-through** (smoothly fades near the cursor and passes `Shift`-lookup directly through to text underneath).
+- **Windows:** renamed main binary to `setsuna-reader.exe` so Discord no longer detects *I Am Setsuna* (shortcut remains *Setsuna*).
+
+#### Dictionaries, Anki, Reader & Mobile
+- **Streaming Yomitan Dexie (`.json`) database importer:** restored with constant-memory streaming — 1+ GB backups (790k+ entries) import cleanly without `string or blob too big` on desktop and Android.
+- **Update channel selector (Stable / Unstable)**, optional toggle to hide missing-audio Anki card warnings, and automatic startup repair of interrupted dictionary indexes.
+- **Reader & Mobile:** 1-click free starter books catalog, smooth scroll chapter transitions, 1-click Mokuro setup, interactive onboarding tours, shared reading v2, LAN source discovery, touch-mode polish, and lower idle CPU usage.
+
+---
+
 ## 0.6.0 beta - 2026-11-25
 
 Внутренняя версия обновления: `8` (`0.6.0` для Tauri updater).

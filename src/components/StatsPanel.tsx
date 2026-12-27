@@ -23,6 +23,7 @@ interface StatsPanelProps {
     textOrientation?: 'horizontal' | 'vertical';
     tabId?: number | string | null;
     tabName?: string;
+    lookupHotkey?: string;
 }
 
 
@@ -139,6 +140,157 @@ const getMetric = (sample: ReadingSpeedSample | TabStats, metric: StatsPanelProp
     return sample.chars;
 };
 
+const FLASHLIGHT_PROXIMITY_PX = 135;
+
+/**
+ * Smooth radial "flashlight" fade + lookup pass-through on the floating stats card.
+ * Updates CSS custom properties directly on the DOM node (zero React re-renders per pixel)
+ * and flips `pointer-events: none` in the capture phase when the lookup hotkey is held so
+ * Shift-hover dictionary lookup scans text directly underneath the stats card.
+ */
+function useStatsFlashlight(
+    panelRef: React.RefObject<HTMLDivElement | null>,
+    enabled: boolean,
+    dragging: boolean,
+    lookupHotkey: string,
+) {
+    const draggingRef = useRef(dragging);
+    draggingRef.current = dragging;
+
+    useEffect(() => {
+        const el = panelRef.current;
+        if (!enabled || !el) return;
+
+        const hotkey = String(lookupHotkey || 'Shift').trim();
+        const parts = hotkey.split('+').map((p) => p.trim()).filter(Boolean);
+        const wantCtrl = parts.some((p) => /^(ctrl|control)$/i.test(p));
+        const wantAlt = parts.some((p) => /^alt$/i.test(p));
+        const wantShift = parts.some((p) => /^shift$/i.test(p));
+        const trigger = parts.find((p) => !/^(ctrl|control|alt|shift)$/i.test(p)) || '';
+        const noModifierHotkey = hotkey.toLowerCase() === 'none';
+        const normalize = (code: string) => code.toLowerCase().replace(/^key/, '').replace(/^digit/, '');
+
+        let triggerHeld = false;
+        let lookupHeld = false;
+        let lastPoint: { x: number; y: number } | null = null;
+
+        const matchesEvent = (event: MouseEvent | PointerEvent | KeyboardEvent) => {
+            if (hotkey === '__disabled__') return false;
+            if (noModifierHotkey) return true;
+            return (
+                event.ctrlKey === wantCtrl
+                && event.altKey === wantAlt
+                && event.shiftKey === wantShift
+                && (!trigger || triggerHeld)
+            );
+        };
+
+        const clearFlashlight = () => {
+            el.classList.remove('is-flashlight', 'is-lookup-passthrough');
+        };
+
+        const applyAt = (x: number, y: number, held: boolean, target?: EventTarget | null) => {
+            if (draggingRef.current) {
+                clearFlashlight();
+                return;
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return;
+
+            const dx = x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0;
+            const dy = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
+            const dist = Math.hypot(dx, dy);
+
+            if (dist >= FLASHLIGHT_PROXIMITY_PX) {
+                clearFlashlight();
+                return;
+            }
+
+            const prox = Math.max(0, Math.min(1, 1 - dist / FLASHLIGHT_PROXIMITY_PX));
+            const eased = prox * prox * (3 - 2 * prox);
+            const fx = x - rect.left;
+            const fy = y - rect.top;
+            const overButton = !held
+                && target instanceof Element
+                && Boolean(target.closest('button'))
+                && el.contains(target);
+
+            el.style.setProperty('--sp-fx', `${fx.toFixed(1)}px`);
+            el.style.setProperty('--sp-fy', `${fy.toFixed(1)}px`);
+
+            if (held) {
+                el.classList.add('is-flashlight', 'is-lookup-passthrough');
+                return;
+            }
+
+            el.classList.remove('is-lookup-passthrough');
+            el.classList.add('is-flashlight');
+
+            // Keep button legible when explicitly hovering Play/Pause without holding Shift,
+            // while strongly fading the card everywhere else so underlying kanji are clear.
+            const a0 = overButton ? Math.max(0.55, 1 - eased * 0.45) : Math.max(0.11, 1 - eased * 0.89);
+            const a1 = overButton ? Math.max(0.72, 1 - eased * 0.28) : Math.max(0.30, 1 - eased * 0.70);
+            const a2 = overButton ? Math.max(0.86, 1 - eased * 0.14) : Math.max(0.62, 1 - eased * 0.38);
+            const blurPx = Math.max(1.5, 14 * (1 - eased * 0.88));
+            const shadowAlpha = Math.max(0.03, 0.2 * (1 - eased * 0.85));
+
+            el.style.setProperty('--sp-radius', overButton ? '95px' : '118px');
+            el.style.setProperty('--sp-a0', a0.toFixed(3));
+            el.style.setProperty('--sp-a1', a1.toFixed(3));
+            el.style.setProperty('--sp-a2', a2.toFixed(3));
+            el.style.setProperty('--sp-blur', `${blurPx.toFixed(1)}px`);
+            el.style.setProperty('--sp-shadow', shadowAlpha.toFixed(3));
+        };
+
+        const onPointerMove = (event: PointerEvent) => {
+            lastPoint = { x: event.clientX, y: event.clientY };
+            lookupHeld = matchesEvent(event);
+            applyAt(event.clientX, event.clientY, lookupHeld, event.target);
+        };
+
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (trigger && normalize(event.code) === normalize(trigger)) triggerHeld = true;
+            lookupHeld = matchesEvent(event);
+            if (lastPoint) applyAt(lastPoint.x, lastPoint.y, lookupHeld);
+        };
+
+        const onKeyUp = (event: KeyboardEvent) => {
+            if (trigger && normalize(event.code) === normalize(trigger)) triggerHeld = false;
+            lookupHeld = matchesEvent(event);
+            if (lastPoint) applyAt(lastPoint.x, lastPoint.y, lookupHeld);
+        };
+
+        const onLeaveOrBlur = () => {
+            triggerHeld = false;
+            lookupHeld = false;
+            lastPoint = null;
+            clearFlashlight();
+        };
+
+        window.addEventListener('pointermove', onPointerMove, { passive: true });
+        // Capture phase ensures `pointer-events: none` is applied BEFORE Lookuper's
+        // bubble-phase `keydown` runs `document.elementFromPoint(x, y)`.
+        window.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('keyup', onKeyUp, true);
+        window.addEventListener('blur', onLeaveOrBlur);
+        document.addEventListener('pointerleave', onLeaveOrBlur);
+        return () => {
+            window.removeEventListener('pointermove', onPointerMove);
+            window.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('keyup', onKeyUp, true);
+            window.removeEventListener('blur', onLeaveOrBlur);
+            document.removeEventListener('pointerleave', onLeaveOrBlur);
+            clearFlashlight();
+        };
+    }, [panelRef, enabled, lookupHotkey]);
+
+    useEffect(() => {
+        if (dragging && panelRef.current) {
+            panelRef.current.classList.remove('is-flashlight', 'is-lookup-passthrough');
+        }
+    }, [dragging, panelRef]);
+}
+
 const StatsPanel = memo(function StatsPanel({
     stats,
     speedSamples = [],
@@ -151,6 +303,7 @@ const StatsPanel = memo(function StatsPanel({
     textOrientation = 'horizontal',
     tabId = null,
     tabName = '',
+    lookupHotkey = 'Shift',
 }: StatsPanelProps) {
     const [analyticsOpen, setAnalyticsOpen] = useState(false);
     const [analyticsClosing, setAnalyticsClosing] = useState(false);
@@ -173,6 +326,7 @@ const StatsPanel = memo(function StatsPanel({
     const { chars, words, sentences, time } = stats;
     const drag = useDraggablePanel(position === 'top-right');
     useJelly(() => drag.panelRef.current, drag.dragging);
+    useStatsFlashlight(drag.panelRef, position === 'top-right', drag.dragging, lookupHotkey);
     // In a small window the full floating card covers a good part of the text;
     // it shrinks to a pill with the timer, time and speed.
     const isSmallWindow = () => typeof window !== 'undefined' && (window.innerWidth < 900 || window.innerHeight < 560);
@@ -239,6 +393,7 @@ const StatsPanel = memo(function StatsPanel({
             return (
                 <>
                     <div
+                        className={`stats-floating${drag.dragging ? ' is-dragging' : ''}`}
                         data-coach="stats"
                         ref={drag.panelRef}
                         {...drag.handlers}
@@ -279,6 +434,7 @@ const StatsPanel = memo(function StatsPanel({
         return (
             <>
                 <div
+                    className={`stats-floating${drag.dragging ? ' is-dragging' : ''}`}
                     data-coach="stats"
                     ref={drag.panelRef}
                     {...drag.handlers}

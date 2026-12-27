@@ -72,6 +72,8 @@ use windows::Win32::UI::Accessibility::{
 };
 
 mod ai_assistant;
+mod flow_ocr;
+mod flow_overlay;
 mod hari;
 mod database_access;
 mod dictionary_share;
@@ -96,6 +98,7 @@ mod japanese_tokenizer;
 mod text_stats;
 mod http_client;
 mod tab_lines;
+mod tab_sync_snapshots;
 mod system_fonts;
 mod lookup_normalization;
 mod japanese_deinflector;
@@ -998,6 +1001,10 @@ fn collect_setsuna_processes() -> Vec<Value> {
 
 #[cfg(target_os = "windows")]
 fn current_process_memory_snapshot() -> Value {
+    let exe_label = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "setsuna-reader.exe".to_string());
     unsafe {
         let process = GetCurrentProcess();
         let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
@@ -1010,7 +1017,7 @@ fn current_process_memory_snapshot() -> Value {
         if ok != 0 {
             return serde_json::json!({
                 "pid": std::process::id().to_string(),
-                "name": "Setsuna.exe",
+                "name": exe_label,
                 "role": "main",
                 "memoryRaw": counters.WorkingSetSize,
                 "privateRaw": counters.PagefileUsage,
@@ -1022,7 +1029,7 @@ fn current_process_memory_snapshot() -> Value {
 
     serde_json::json!({
         "pid": std::process::id().to_string(),
-        "name": "Setsuna.exe",
+        "name": exe_label,
         "role": "main",
         "memoryRaw": 0,
         "source": "GetProcessMemoryInfoFailed",
@@ -2120,9 +2127,29 @@ fn build_flow_lookup_window(app: &AppHandle) -> Result<tauri::WebviewWindow, Str
             .parent(&owner)
             .map_err(|error| format!("Failed to attach Setsuna Flow lookup window: {error}"))?;
     }
-    builder
+    let win = builder
         .build()
-        .map_err(|error| format!("Failed to create Setsuna Flow lookup window: {error}"))
+        .map_err(|error| format!("Failed to create Setsuna Flow lookup window: {error}"))?;
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        use winapi::shared::windef::HWND;
+        use winapi::um::winuser::{
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+            HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_BORDER,
+            WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        };
+        let raw = hwnd.0 as HWND;
+        unsafe {
+            let st = GetWindowLongPtrW(raw, GWL_STYLE);
+            let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
+            SetWindowLongPtrW(raw, GWL_STYLE, (st & !strip) | (WS_POPUP as isize));
+            let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+            SetWindowLongPtrW(raw, GWL_EXSTYLE, (ex & !(WS_EX_APPWINDOW as isize)) | (WS_EX_TOOLWINDOW as isize));
+            SetWindowPos(raw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+    Ok(win)
 }
 
 #[tauri::command]
@@ -2146,6 +2173,7 @@ fn open_jl_mode_window(
         *last_line = text_to_send.clone();
     }
 
+    flow_overlay::stop(&app, None);
     let window = match app.get_webview_window("jl_mode") {
         Some(window) => window,
         None => build_flow_window(&app)?,
@@ -2164,6 +2192,7 @@ fn open_jl_mode_window(
 
 #[tauri::command]
 fn close_jl_mode_window(app: AppHandle) {
+    flow_overlay::stop(&app, None);
     hide_flow_lookup(&app);
     if let Some(window) = app.get_webview_window("jl_mode") {
         hide_flow_window(&window);
@@ -2179,10 +2208,18 @@ fn is_jl_mode_window_open(state: State<'_, JlModeState>) -> bool {
 /// Places the lookup window under the word, or above it when the screen has
 /// no room below, keeping it inside the monitor's work area.
 fn place_flow_lookup_window(window: &tauri::WebviewWindow, anchor: FlowLookupAnchor, height: f64) {
+    // The monitor with the word; the lookup may still be on another one.
     let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|monitor| {
+            let scale = monitor.scale_factor();
+            let (left, top) = (monitor.position().x as f64 / scale, monitor.position().y as f64 / scale);
+            anchor.x >= left && anchor.x < left + monitor.size().width as f64 / scale
+                && anchor.top >= top && anchor.top < top + monitor.size().height as f64 / scale
+        })
+        .or_else(|| window.current_monitor().ok().flatten())
         .or_else(|| window.primary_monitor().ok().flatten());
     let (left, top, right, bottom) = match &monitor {
         Some(monitor) => {
@@ -2272,7 +2309,7 @@ fn watch_flow_lookup_outside_clicks(app: AppHandle) {
     }
     std::thread::spawn(move || {
         use winapi::shared::windef::{HWND as RawHwnd, POINT as RawPoint, RECT};
-        use winapi::um::winuser::{GetAsyncKeyState, GetCursorInfo, GetWindowRect, CURSORINFO, VK_LBUTTON};
+        use winapi::um::winuser::{GetAsyncKeyState, GetCursorInfo, GetWindowRect, IsWindowVisible, CURSORINFO, VK_LBUTTON};
         const CURSOR_SUPPRESSED: u32 = 0x0000_0002;
         let button_down = || (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0;
         // (suppressed by touch/pen, position)
@@ -2286,7 +2323,8 @@ fn watch_flow_lookup_outside_clicks(app: AppHandle) {
             let window = app.get_webview_window(label)?;
             let hwnd = window.hwnd().ok()?.0 as RawHwnd;
             let mut rect: RECT = unsafe { std::mem::zeroed() };
-            (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
+            // Flow itself is hidden while it lies on the game's text.
+            (unsafe { IsWindowVisible(hwnd) != 0 && GetWindowRect(hwnd, &mut rect) != 0 }).then_some(rect)
         };
         let mut was_down = button_down();
         let mut last_point = cursor().map(|(_, point)| (point.x, point.y));
@@ -2317,7 +2355,7 @@ fn watch_flow_lookup_outside_clicks(app: AppHandle) {
                 {
                     let inside = ["jl_mode", "jl_lookup"].iter().filter_map(|label| rect_of(label)).any(|rect| {
                         point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
-                    });
+                    }) || app.state::<flow_overlay::FlowOverlayState>().takes(point.x, point.y);
                     if !inside {
                         state.shown.store(false, Ordering::SeqCst);
                         let handle = app.clone();
@@ -6275,6 +6313,7 @@ fn hide_windows_to_tray(app: &AppHandle) {
     let discord_state = app.state::<DiscordPresenceState>();
     let _ = clear_discord_runtime(discord_state.inner());
     let _ = app.emit("setsuna://tray-state", true);
+    flow_overlay::stop(app, None);
     if let Some(window) = app.get_window("main") {
         let _ = window.hide();
     }
@@ -6334,7 +6373,6 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_show" => show_main_from_tray(app),
             "tray_quit" => {
                 APP_EXIT_REQUESTED.store(true, Ordering::SeqCst);
-                ai_assistant::shutdown(app);
                 hari::shutdown(app);
                 app.exit(0);
             }
@@ -6493,12 +6531,29 @@ fn main() {
             dictionary_share::receive_shared_dictionaries,
             dictionary_share::inspect_shared_dictionaries,
             update_channel::check_unstable_update,
+            flow_overlay::flow_overlay_start,
+            flow_overlay::flow_overlay_has_game,
+            flow_overlay::flow_overlay_stop,
+            flow_overlay::flow_overlay_view,
+            flow_overlay::flow_overlay_set_hud,
+            flow_overlay::flow_overlay_hud_cleared,
+            flow_overlay::flow_overlay_pause_hotkey,
+            flow_overlay::flow_overlay_rescan,
+            flow_overlay::flow_overlay_set_hotkey,
+            flow_overlay::flow_overlay_set_ocr,
+            flow_overlay::flow_overlay_ocr_rescan,
+            flow_overlay::flow_overlay_ocr_toggle,
+            flow_overlay::flow_overlay_ocr_status,
+            flow_overlay::flow_overlay_open_ocr_settings,
+            flow_overlay::flow_overlay_show_main,
+            flow_overlay::flow_overlay_hold,
+            flow_overlay::flow_overlay_notice,
+            flow_overlay::flow_overlay_ocr_badge,
+            flow_overlay::flow_overlay_forward,
             ai_assistant::ai_status,
-            ai_assistant::ai_download_model,
-            ai_assistant::ai_cancel_download,
-            ai_assistant::ai_delete_model,
-            ai_assistant::ai_set_models_dir,
-            ai_assistant::ai_stop,
+            ai_assistant::ai_set_key,
+            ai_assistant::ai_list_models,
+            ai_assistant::ai_delete_local_data,
             ai_assistant::ai_chat,
             ai_assistant::ai_cancel,
             ai_assistant::ai_history_load,
@@ -6509,9 +6564,8 @@ fn main() {
             hari::hari_list_scripts,
             hari::hari_toggle_favorite,
             hari::hari_set_script_emulator,
-            hari::hari_set_agent_dir,
-            hari::hari_install_engine,
             hari::hari_update_scripts,
+            hari::hari_check_scripts_update,
             hari::hari_clear_logs,
             hari::hari_pick_window_drag,
             text_stats::count_text_stats,
@@ -6592,6 +6646,10 @@ fn main() {
             tab_lines::load_tab_lines,
             tab_lines::prune_tab_lines,
             tab_lines::list_tab_lines,
+            tab_sync_snapshots::save_tab_sync_snapshot,
+            tab_sync_snapshots::list_tab_sync_snapshots,
+            tab_sync_snapshots::load_tab_sync_snapshot,
+            tab_sync_snapshots::delete_tab_sync_snapshot,
             save_workspace_state,
             load_workspace_state,
             get_data_file_path,
@@ -6669,7 +6727,7 @@ fn main() {
         .setup(|app| {
             start_diagnostics_logger(app.handle().clone());
             app.manage(ai_assistant::AiState::default());
-            ai_assistant::start_idle_reaper(app.handle().clone());
+            app.manage(flow_overlay::FlowOverlayState::default());
             app.manage(hari::HariState::default());
             hari::start_watcher(app.handle().clone());
 

@@ -68,6 +68,8 @@ test('menu and every settings section have tips with unique ids in both language
     }
     const ankiIds = settingsTips('anki', 'ru').map((step) => step.id);
     assert.ok(ankiIds.includes('settings.anki-connect') && ankiIds.includes('settings.anki-connected') && ankiIds.includes('settings.anki-dupes'));
+    const jlIds = settingsTips('jl', 'ru').map((step) => step.id);
+    assert.ok(jlIds.includes('settings.jl-overlay') && jlIds.includes('settings.jl-main') && jlIds.includes('settings.jl-bubble'));
     const cloudIds = settingsTips('cloud', 'ru').map((step) => step.id);
     for (const expected of ['settings.cloud-connect', 'settings.cloud-connected', 'settings.cloud-quota', 'settings.cloud-backup', 'settings.cloud-archive', 'settings.cloud-dict']) {
         assert.ok(cloudIds.includes(expected), `cloud covers ${expected}`);

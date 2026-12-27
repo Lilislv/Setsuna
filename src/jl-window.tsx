@@ -14,6 +14,8 @@ installAutoHideScrollbars();
 import "./styles/motion.css";
 import "./jl-window.css";
 import { disableNativeContextMenu } from "./utils/nativeContextMenu";
+import { hasFlowOverlayGame, readOverlayMode, saveOverlayMode, startFlowOverlay } from "./features/flow-overlay/overlayModel";
+import { FLOW_CAPTURE_SOURCE_KEY, FLOW_OVERLAY_TARGET_EXE_KEY } from "./utils/flowCaptureSource";
 import { isTapGesture, setTouchModeSetting, useTouchMode } from "./utils/touchMode";
 
 disableNativeContextMenu();
@@ -239,6 +241,80 @@ function JlWindow() {
     // Flow's windows exist (hidden) from startup. While hidden it polls nothing:
     // every timer tick and IPC call wakes the CPU of a laptop on battery.
     const [flowVisible, setFlowVisible] = useState(false);
+    // Flow lies on the game's own text (src/flow-overlay.tsx) and this window is hidden.
+    const overlayRef = useRef(false);
+    const [overlayError, setOverlayError] = useState("");
+    useEffect(() => {
+        const stops: Array<() => void> = [];
+        let disposed = false;
+        const on = (event: string, run: (payload: unknown) => void) =>
+            void listen(event, ({ payload }) => run(payload)).then((stop) => { if (disposed) stop(); else stops.push(stop); });
+        on("flow_overlay_active", (active) => {
+            overlayRef.current = active === true;
+            if (active) {
+                setFlowVisible(false);
+                setOverlayError("");
+            }
+        });
+        // The user went back to this window: Flow opens as a window from now on.
+        on("flow_overlay_returned", (reason) => {
+            if (reason === "no_game") setOverlayError("no_game");
+            else {
+                setOverlayError("");
+                saveOverlayMode({ on: false });
+            }
+        });
+        return () => {
+            disposed = true;
+            stops.forEach((stop) => stop());
+        };
+    }, []);
+    const layOnGame = useCallback(() => {
+        setOverlayError("");
+        saveOverlayMode({ on: true });
+        void startFlowOverlay().catch((error) => setOverlayError(String(error)));
+    }, []);
+
+    // If Flow was opened before the game launched, auto-attach to Invisible Flow
+    // the moment the game window appears (or Hari connects / first line arrives).
+    useEffect(() => {
+        if (!flowVisible || overlayError !== "no_game" || !readOverlayMode().on) return;
+        let disposed = false;
+        let checking = false;
+        const tryAttach = async () => {
+            if (disposed || checking || overlayRef.current || !readOverlayMode().on) return;
+            checking = true;
+            try {
+                const found = await hasFlowOverlayGame();
+                if (!disposed && found && !overlayRef.current && readOverlayMode().on) {
+                    setOverlayError("");
+                    await startFlowOverlay();
+                }
+            } catch {
+                // Keep waiting quietly until the game window opens.
+            } finally {
+                checking = false;
+            }
+        };
+        const timer = window.setInterval(() => void tryAttach(), 1800);
+        const onStorage = (event: StorageEvent) => {
+            if (event.key === null || event.key === FLOW_CAPTURE_SOURCE_KEY || event.key === FLOW_OVERLAY_TARGET_EXE_KEY) {
+                void tryAttach();
+            }
+        };
+        let unlistenLine: (() => void) | undefined;
+        void listen("jl_mode_line", () => void tryAttach()).then((fn) => {
+            if (disposed) fn();
+            else unlistenLine = fn;
+        });
+        window.addEventListener("storage", onStorage);
+        return () => {
+            disposed = true;
+            window.clearInterval(timer);
+            unlistenLine?.();
+            window.removeEventListener("storage", onStorage);
+        };
+    }, [flowVisible, overlayError]);
     useEffect(() => {
         let disposed = false;
         let unlisten: (() => void) | undefined;
@@ -425,7 +501,7 @@ function JlWindow() {
 
     useEffect(() => {
         lastLookupRef.current = "";
-        if (!currentLine || settings.jlModeAutoLookupFirstWord !== true || historyIndex !== backlog.length - 1) return;
+        if (overlayRef.current || !currentLine || settings.jlModeAutoLookupFirstWord !== true || historyIndex !== backlog.length - 1) return;
         const first = currentLine.search(/[A-Za-z\u3040-\u30ff\u3400-\u9fff]/);
         if (first >= 0) window.setTimeout(() => void runLookupAt(30, 44, first), 80);
     }, [currentLine, historyIndex, backlog.length, settings.jlModeAutoLookupFirstWord, runLookupAt]);
@@ -742,6 +818,9 @@ function JlWindow() {
                         >◐</button>
                     </div>
                     <div className="flow-group">
+                        <button onClick={layOnGame} title={L(`Lie on the game's own text, invisible: click words right in the game (${readOverlayMode().hotkey} opens the in-game overlay)`, `Лечь на текст в игре и стать невидимым: слова кликаются прямо в игре (${readOverlayMode().hotkey} открывает игровой оверлей)`)}>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 8V5h3M17 5h3v3M20 16v3h-3M7 19H4v-3M8 10h8M8 14h5" /></svg>
+                        </button>
                         <button className="flow-collapse-btn" onClick={collapse} title={L("Fold into a bubble (tap it to bring Flow back)", "Свернуть в пузырь (тап по нему вернёт Flow)")}>
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="12" cy="12" r="5.5" /></svg>
                         </button>
@@ -824,6 +903,20 @@ function JlWindow() {
                             )}
                         </span>
                         <button type="button" onClick={(event) => { event.stopPropagation(); dismissBubbleHint(); }}>{L("Got it", "Понятно")}</button>
+                    </div>
+                )}
+
+                {overlayError && (
+                    <div className="flow-hint" role="alert">
+                        <span>
+                            {overlayError === "no_game"
+                                ? L("Waiting for the game window to start Invisible Flow automatically…", "Жду окно игры — как только откроешь игру, бесшовный Flow включится сам…")
+                                : overlayError}
+                        </span>
+                        {overlayError === "no_game" && (
+                            <button type="button" onClick={(event) => { event.stopPropagation(); layOnGame(); }}>{L("Retry", "Проверить")}</button>
+                        )}
+                        <button type="button" onClick={(event) => { event.stopPropagation(); setOverlayError(""); }}>{L("Stay here", "Остаться в окне")}</button>
                     </div>
                 )}
 

@@ -16,6 +16,7 @@ import { IconSparkle } from './Icons';
 import { sharedBadge, sharedBadgeClass } from './sharedLiveBadge';
 import type { ShareStatus } from '../utils/useSharedReading';
 import { HariIcon } from '../features/hari/HariIcon';
+import { TabSyncBadge } from '../features/tab-sync/TabSyncModals';
 import {
     formatHariStatusText,
     formatHariTileHint,
@@ -27,6 +28,7 @@ import {
 type TabStatus = NonNullable<Tab['status']>;
 
 const lockToVerticalAxis: Modifier = ({ transform }) => ({ ...transform, x: 0 });
+const ISLAND_PIN_KEY = 'setsuna-reader-island-pinned';
 
 /** One draggable tab row: dnd-kit moves it, the jelly hook squishes it. */
 /** "LIVE · 2" on a broadcast tab, "LIVE" on a followed one, grey once the room ended. */
@@ -118,6 +120,12 @@ export const TopBar = ({
     clearAll,
     openHome,
     openSettings,
+    tabSubView,
+    onToggleBoard,
+    boardCount,
+    boardUnread,
+    tabSync,
+    openCloudSettings,
     lookupOpen,
     closeLookup,
     escMenuBlocked,
@@ -185,10 +193,13 @@ export const TopBar = ({
         const copy: Tab = {
             ...source,
             id: Date.now(),
+            uid: undefined,
+            shared: undefined,
             name: `${source.name} copy`,
             stats: { ...source.stats },
             lines: [...source.lines],
             speedSamples: source.speedSamples ? [...source.speedSamples] : undefined,
+            boardNotes: source.boardNotes ? source.boardNotes.map((n: NonNullable<Tab['boardNotes']>[number]) => ({ ...n })) : undefined,
             archived: false,
         };
         setTabs((prev: Tab[]) => {
@@ -300,6 +311,15 @@ export const TopBar = ({
         { id: 'capture', label: isEn ? 'Capture' : 'Захват', hint: activeTab?.captureSource?.name || t('topbar.captureSource'), icon: <MenuIcons.IconPin />, onSelect: openCaptureSourcePicker },
         { id: 'deck', label: isEn ? 'Anki deck' : 'Колода', hint: activeTab?.ankiDeck || (isEn ? `As in settings: ${settings?.ankiDeck || '-'}` : `Как в настройках: ${settings?.ankiDeck || '-'}`), icon: <MenuIcons.IconDeck />, onSelect: () => setDeckPickerOpen(true) },
         { id: 'shared', label: isEn ? 'Read together' : 'Читать вместе', hint: activeTab?.shared ? (activeTab.shared.role === 'host' ? (isEn ? `On air · ${activeTab.shared.code}` : `В эфире · ${activeTab.shared.code}`) : (isEn ? `Following · ${activeTab.shared.code}` : `Смотрю эфир · ${activeTab.shared.code}`)) : (isEn ? 'Broadcast or join by code' : 'Эфир вкладки или вход по коду'), icon: <MenuIcons.IconShare />, onSelect: () => openSharedReading?.(activeTab?.id) },
+        {
+            id: 'board',
+            label: isEn ? 'Grammar board' : 'Доска',
+            hint: boardCount > 0
+                ? (isEn ? `${boardCount} notes in this tab` : `Записей во вкладке: ${boardCount}`)
+                : (isEn ? 'Grammar & tab notes' : 'Грамматика и заметки'),
+            icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M8 9h8M8 13h5M8 17h3" /></svg>,
+            onSelect: () => onToggleBoard?.(),
+        },
         { id: 'flow', label: 'Flow', hint: isEn ? 'Floating reader' : 'Окно поверх игры', icon: <MenuIcons.IconLayers />, onSelect: openJlModeWindow },
         { id: 'search', label: t('common.search'), hint: 'Ctrl + F', icon: <MenuIcons.IconSearch />, onSelect: openSearch },
         { id: 'settings', label: t('topbar.settings'), hint: isEn ? 'Sources, lookup, Anki' : 'Источники, лукап, Anki', icon: <MenuIcons.IconSettings />, onSelect: openSettings },
@@ -316,9 +336,34 @@ export const TopBar = ({
     }, [isMenuOpen]);
 
     // Top island: hidden while reading, revealed when the pointer reaches the
-    // top edge of the window and briefly after switching tabs.
-    const [islandVisible, setIslandVisible] = useState(false);
-    const islandVisibleRef = useRef(false);
+    // top edge of the window and briefly after switching tabs — unless pinned.
+    const [islandPinned, setIslandPinned] = useState<boolean>(() => {
+        try { return localStorage.getItem(ISLAND_PIN_KEY) === '1'; } catch { return false; }
+    });
+    const islandPinnedRef = useRef(islandPinned);
+    islandPinnedRef.current = islandPinned;
+    const toggleIslandPin = () => {
+        setIslandPinned((prev) => {
+            const next = !prev;
+            try { localStorage.setItem(ISLAND_PIN_KEY, next ? '1' : '0'); } catch {}
+            return next;
+        });
+    };
+    useEffect(() => {
+        document.documentElement.classList.toggle('reader-island-pinned', islandPinned);
+        if (islandPinned) {
+            window.clearTimeout(islandHideTimer.current);
+            islandHidePending.current = false;
+            islandVisibleRef.current = true;
+            setIslandVisible(true);
+        }
+        return () => {
+            document.documentElement.classList.remove('reader-island-pinned');
+        };
+    }, [islandPinned]);
+
+    const [islandVisible, setIslandVisible] = useState(islandPinned);
+    const islandVisibleRef = useRef(islandPinned);
     const islandHoverRef = useRef(false);
     // While tips run the island never hides: moving the mouse to a tip used to
     // count as leaving the island and slid it away from under the tip.
@@ -326,12 +371,12 @@ export const TopBar = ({
     const islandHideTimer = useRef(0);
     const islandHidePending = useRef(false);
     const hideIslandLater = (delayMs: number) => {
-        if (coachActiveRef.current) return;
+        if (coachActiveRef.current || islandPinnedRef.current) return;
         window.clearTimeout(islandHideTimer.current);
         islandHidePending.current = true;
         islandHideTimer.current = window.setTimeout(() => {
             islandHidePending.current = false;
-            if (islandHoverRef.current || coachActiveRef.current) return;
+            if (islandHoverRef.current || coachActiveRef.current || islandPinnedRef.current) return;
             islandVisibleRef.current = false;
             setIslandVisible(false);
         }, delayMs);
@@ -396,10 +441,10 @@ export const TopBar = ({
         useClipboard,
     });
     // The lookup popup often opens at the top of the window (first lines), right
-    // where the island appears; keep the island out of its way while it is open.
-    // Touch mode has no hover to reveal the island, so it stays on screen.
+    // where the island appears; keep the island out of its way while it is open
+    // unless the user explicitly pinned it. Touch mode has no hover, so it stays visible.
     const touchInput = useTouchMode();
-    const islandHidden = (!islandVisible && !touchInput) || isMenuOpen || Boolean(lookupOpen);
+    const islandHidden = (!islandPinned && !islandVisible && !touchInput) || isMenuOpen || (!islandPinned && Boolean(lookupOpen));
 
     // Archived tabs: opening one shows it read-only, nothing moves it out of the archive.
     const archiveList = (
@@ -424,6 +469,16 @@ export const TopBar = ({
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" /></svg>
                         </span>
                         <span className="app-menu-tab-name">{tab.name || (isEn ? 'Unnamed tab' : 'Без названия')}</span>
+                        <TabSyncBadge
+                            badge={tabSync?.getTabBadge?.(tab)}
+                            language={isEn ? 'en' : 'ru'}
+                            onClick={() => {
+                                const b = tabSync?.getTabBadge?.(tab);
+                                if (b?.state === 'conflict') { setIsMenuOpen(false); tabSync.setConflictModalOpen(true); }
+                                else if (b?.state === 'error' || b?.state === 'disconnected') { setIsMenuOpen(false); openCloudSettings?.(); }
+                                else void tabSync?.syncNow?.({ openConflictsOnDetect: true });
+                            }}
+                        />
                         <span className="app-menu-tab-meta">{formatChars(tab.stats?.chars || 0)}</span>
                     </div>
                 );
@@ -508,6 +563,16 @@ export const TopBar = ({
                         )}
                         {tab.shared && <LiveMark tab={tab} status={sharedStatus?.[tab.id]} isEn={isEn} />}
                         {type && <span className="app-menu-tab-type" title={type.title} style={{ color: type.color }}>{type.icon}</span>}
+                        <TabSyncBadge
+                            badge={tabSync?.getTabBadge?.(tab)}
+                            language={isEn ? 'en' : 'ru'}
+                            onClick={() => {
+                                const b = tabSync?.getTabBadge?.(tab);
+                                if (b?.state === 'conflict') { setIsMenuOpen(false); tabSync.setConflictModalOpen(true); }
+                                else if (b?.state === 'error' || b?.state === 'disconnected') { setIsMenuOpen(false); openCloudSettings?.(); }
+                                else void tabSync?.syncNow?.({ openConflictsOnDetect: true });
+                            }}
+                        />
                         <span className="app-menu-tab-meta" title={isEn ? 'Characters read' : 'Прочитано символов'}>{formatChars(tab.stats?.chars || 0)}</span>
                         {visibleTabs.length > 1 && (
                             <button
@@ -533,7 +598,7 @@ export const TopBar = ({
     return (
         <>
             <div
-                className={`reader-island${islandHidden ? ' is-hidden' : ''}${activeTab?.archived ? ' is-archived' : ''}`}
+                className={`reader-island${islandHidden ? ' is-hidden' : ''}${islandPinned ? ' is-pinned' : ''}${activeTab?.archived ? ' is-archived' : ''}`}
                 aria-hidden={islandHidden}
                 onPointerEnter={() => { islandHoverRef.current = true; showIsland(null); }}
                 onPointerLeave={() => { islandHoverRef.current = false; hideIslandLater(600); }}
@@ -616,6 +681,21 @@ export const TopBar = ({
                 )}
                 <button
                     type="button"
+                    className={`reader-island-flow reader-island-board${tabSubView === 'board' ? ' is-active' : ''}`}
+                    tabIndex={islandHidden ? -1 : 0}
+                    onClick={() => onToggleBoard?.()}
+                    aria-pressed={tabSubView === 'board'}
+                    title={tabSubView === 'board'
+                        ? (isEn ? 'Return to text' : 'Вернуться к тексту')
+                        : (isEn ? 'Open this tab’s grammar & notes board' : 'Открыть доску грамматики и заметок вкладки')}
+                >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M8 9h8M8 13h5" /></svg>
+                    <span>{isEn ? 'Board' : 'Доска'}</span>
+                    {boardCount > 0 && <span className="reader-island-board-badge">{boardCount}</span>}
+                    {boardUnread && tabSubView !== 'board' && <span className="reader-island-board-unread" aria-hidden="true" />}
+                </button>
+                <button
+                    type="button"
                     className={`reader-island-flow${flowOpen ? ' is-active' : ''}`}
                     data-coach="flow"
                     tabIndex={islandHidden ? -1 : 0}
@@ -644,6 +724,44 @@ export const TopBar = ({
                         <span>{isEn ? 'AI' : 'ИИ'}</span>
                     </button>
                 )}
+                {tabSync?.enabled && (() => {
+                    const conflictCount = tabSync.conflicts?.length || 0;
+                    const syncStatus = tabSync.status;
+                    const title = conflictCount > 0
+                        ? (isEn ? `Tab sync conflicts (${conflictCount}) — click to choose` : `Конфликты автосинка (${conflictCount}) — нажми для выбора`)
+                        : syncStatus === 'syncing'
+                            ? (isEn ? 'Syncing tabs with Google Drive…' : 'Синхронизация вкладок с Google Drive…')
+                            : syncStatus === 'error'
+                                ? (tabSync.error || (isEn ? 'Tab sync error' : 'Ошибка автосинка'))
+                                : syncStatus === 'disconnected'
+                                    ? (isEn ? 'Google Drive disconnected' : 'Google Drive не подключён')
+                                    : tabSync.lastSyncedAt
+                                        ? (isEn
+                                            ? `Tabs synced at ${new Date(tabSync.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — click to sync now`
+                                            : `Вкладки синхронизированы в ${new Date(tabSync.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — нажми для синка`)
+                                        : (isEn ? 'Auto-sync tabs with Google Drive' : 'Автосинк вкладок с Google Drive');
+                    return (
+                        <button
+                            type="button"
+                            className={`reader-island-flow reader-island-sync${conflictCount > 0 ? ' is-conflict' : syncStatus === 'syncing' ? ' is-syncing' : syncStatus === 'error' ? ' is-error' : ''}`}
+                            tabIndex={islandHidden ? -1 : 0}
+                            onClick={() => {
+                                if (conflictCount > 0) tabSync.setConflictModalOpen(true);
+                                else if (syncStatus === 'disconnected' || syncStatus === 'error') openCloudSettings?.();
+                                else void tabSync.syncNow({ openConflictsOnDetect: true });
+                            }}
+                            title={title}
+                            aria-label={title}
+                        >
+                            {syncStatus === 'syncing' ? (
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
+                            ) : (
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" /></svg>
+                            )}
+                            {conflictCount > 0 && <span>{conflictCount}</span>}
+                        </button>
+                    );
+                })()}
                 <button
                     type="button"
                     className="reader-island-menu"
@@ -654,6 +772,24 @@ export const TopBar = ({
                 >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" /></svg>
                     <kbd>Esc</kbd>
+                </button>
+                <button
+                    type="button"
+                    className={`reader-island-flow reader-island-pin${islandPinned ? ' is-active' : ''}`}
+                    tabIndex={islandHidden ? -1 : 0}
+                    onClick={toggleIslandPin}
+                    aria-pressed={islandPinned}
+                    title={islandPinned
+                        ? (isEn ? 'Unpin top bar (auto-hide)' : 'Открепить панель (скрывать автоматически)')
+                        : (isEn ? 'Pin top bar so it stays visible' : 'Закрепить панель сверху')}
+                    aria-label={islandPinned
+                        ? (isEn ? 'Unpin top bar' : 'Открепить панель')
+                        : (isEn ? 'Pin top bar' : 'Закрепить панель')}
+                >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill={islandPinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M12 17v5" />
+                        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                    </svg>
                 </button>
                 <TourHelpButton surface="mode:texthooker" language={isEn ? 'en' : 'ru'} className="reader-island-flow reader-island-help" />
             </div>

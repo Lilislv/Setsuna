@@ -1,0 +1,12 @@
+[package]
+name = "text-locator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Finds where a known line of text is drawn in a picture of a game window."
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winapi = { version = "0.3.9", features = ["wingdi", "winuser", "windef"] }
+
+[profile.dev]
+opt-level = 3

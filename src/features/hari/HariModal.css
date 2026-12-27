@@ -6,9 +6,8 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
-    background: rgba(0, 0, 0, 0.56);
-    backdrop-filter: blur(8px);
-    animation: hariFadeIn 0.16s ease-out;
+    background: rgba(0, 0, 0, 0.68);
+    animation: hariFadeIn 0.14s ease-out;
 }
 
 .hari-modal {
@@ -124,10 +123,6 @@
     color: var(--accent-blue);
 }
 
-.hari-status-pill.is-connecting .hari-status-dot {
-    animation: fast-blink 0.8s infinite;
-}
-
 .hari-status-pill.is-exe_not_open {
     background: color-mix(in srgb, #e0a83a 16%, transparent);
     color: #e0a83a;
@@ -229,6 +224,16 @@
     gap: 8px;
 }
 
+.hari-scripts-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--bg-main);
+    border: 1px solid var(--border-main);
+}
+
 .hari-progress {
     display: flex;
     flex-direction: column;
@@ -256,9 +261,9 @@
     transition: width 0.2s ease;
 }
 
-.hari-progress-fill.is-indeterminate {
-    width: 45%;
-    animation: hariIndeterminate 1.2s ease-in-out infinite;
+.hari-progress-fill.is-unknown {
+    width: 100%;
+    opacity: 0.45;
 }
 
 .hari-error-banner {
@@ -322,6 +327,26 @@
 
 .hari-mini-btn:hover {
     border-color: color-mix(in srgb, var(--accent-blue) 50%, var(--border-main));
+}
+
+.hari-autosync-btn.is-active {
+    background: color-mix(in srgb, var(--accent-blue) 18%, var(--bg-main));
+    border-color: color-mix(in srgb, var(--accent-blue) 55%, var(--border-main));
+    color: var(--accent-blue);
+    font-weight: 600;
+}
+
+.hari-sync-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(76, 175, 80, 0.13);
+    border: 1px solid rgba(76, 175, 80, 0.34);
+    color: #9ae59e;
+    font-size: 12px;
 }
 
 .hari-runtime-select {
@@ -760,7 +785,3 @@
 
 @keyframes hariFadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes hariPopIn { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
-@keyframes hariIndeterminate {
-    0% { transform: translateX(-100%); }
-    100% { transform: translateX(260%); }
-}

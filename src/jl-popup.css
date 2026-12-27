@@ -1,5 +1,5 @@
 /* Flow lookup: a transparent window holding one card, sized to the article. */
-html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
+html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
 
 .jl-popup-root {
   position: fixed;
@@ -11,7 +11,8 @@ html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; back
   border-radius: 14px;
 }
 
-.jl-popup-content { position: absolute; inset: 0; overflow: hidden; }
+/* Own stacking context: the article's z-index (10000) stays under the close button and notices. */
+.jl-popup-content { position: absolute; inset: 0; overflow: hidden; z-index: 0; }
 .jl-popup-empty { padding: 18px; color: var(--text-muted); font: 500 13px/1.5 "Segoe UI", sans-serif; overflow-wrap: anywhere; }
 
 .jl-popup-close {
@@ -59,4 +60,29 @@ html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; back
   border-radius: 12px;
   background: var(--bg-panel);
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+
+/* Card add results (replaces native alert(), which breaks in this window). */
+.jl-popup-notice {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 8px;
+  z-index: 40;
+  padding: 8px 12px;
+  color: var(--text-main);
+  background: var(--bg-side, var(--bg-panel));
+  border: 1px solid var(--line, var(--border-main));
+  border-left: 3px solid var(--accent-blue, #4fa6ff);
+  border-radius: 10px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  font: 500 13px/1.45 "Segoe UI", sans-serif;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  animation: jl-popup-notice-in 0.16s ease-out;
+}
+
+@keyframes jl-popup-notice-in {
+  from { transform: translateY(4px); }
+  to { transform: none; }
 }

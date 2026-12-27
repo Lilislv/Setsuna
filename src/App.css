@@ -131,6 +131,51 @@ body {
     overflow-y: auto;
     padding: 25px 35px;
     padding-bottom: 30vh;
+    transition: padding-top 180ms ease;
+}
+
+html.reader-island-pinned .text-container {
+    padding-top: 66px;
+}
+
+/* Floating StatsPanel radial flashlight fade & lookup pass-through */
+.stats-floating {
+    transition: opacity 150ms ease, box-shadow 150ms ease, background-color 250ms ease, border-color 250ms ease;
+}
+
+.stats-floating.is-flashlight:not(.is-dragging) {
+    backdrop-filter: blur(var(--sp-blur, 4px)) !important;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, var(--sp-shadow, 0.08)) !important;
+    -webkit-mask-image: radial-gradient(
+        circle var(--sp-radius, 110px) at var(--sp-fx, 50%) var(--sp-fy, 50%),
+        rgba(0, 0, 0, var(--sp-a0, 0.14)) 0%,
+        rgba(0, 0, 0, var(--sp-a1, 0.36)) 55%,
+        rgba(0, 0, 0, var(--sp-a2, 0.7)) 100%
+    );
+    mask-image: radial-gradient(
+        circle var(--sp-radius, 110px) at var(--sp-fx, 50%) var(--sp-fy, 50%),
+        rgba(0, 0, 0, var(--sp-a0, 0.14)) 0%,
+        rgba(0, 0, 0, var(--sp-a1, 0.36)) 55%,
+        rgba(0, 0, 0, var(--sp-a2, 0.7)) 100%
+    );
+}
+
+.stats-floating.is-lookup-passthrough:not(.is-dragging) {
+    pointer-events: none !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+    -webkit-mask-image: radial-gradient(
+        circle 132px at var(--sp-fx, 50%) var(--sp-fy, 50%),
+        rgba(0, 0, 0, 0.04) 0%,
+        rgba(0, 0, 0, 0.12) 56%,
+        rgba(0, 0, 0, 0.28) 100%
+    );
+    mask-image: radial-gradient(
+        circle 132px at var(--sp-fx, 50%) var(--sp-fy, 50%),
+        rgba(0, 0, 0, 0.04) 0%,
+        rgba(0, 0, 0, 0.12) 56%,
+        rgba(0, 0, 0, 0.28) 100%
+    );
 }
 
     .text-container.flash {

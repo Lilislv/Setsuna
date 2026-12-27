@@ -2,14 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-    AI_DEFAULT_MODEL,
     AI_MEMORY_SYSTEM,
+    aiErrorText,
     aiExplainPrompt,
     aiMemoryExtractPrompt,
     aiMemoryPrompt,
     aiSystemPrompt,
     parseAiMemoryItems,
+    readAiConnection,
     readAiPromptSettings,
+    sendAiChat,
     type AiExplainRequest,
     type AiMemoryItem,
 } from "../utils/aiAssistant";
@@ -42,7 +44,9 @@ type ChatMessage = {
     think?: boolean;
     error?: string;
     reasoningChars?: number;
-    tokensPerSecond?: number;
+    /** Tokens the provider counted for this answer (question and answer together). */
+    tokens?: number;
+    truncated?: boolean;
     cancelled?: boolean;
 };
 
@@ -271,8 +275,6 @@ export default function AiPanel({ open, settings, request, activeTabId, activeTa
     // into `replaceIndex` when retrying.
     const runBlock = useCallback(async (key: string, blockId: string, options: { think: boolean; replaceIndex?: number }) => {
         if (runningRef.current) return;
-        // The model serves one request at a time: the user's question wins over a memory scan.
-        if (scanRef.current) invoke("ai_cancel", { requestId: scanRef.current.requestId }).catch(() => {});
         const chat = historyRef.current.chats.find((c) => c.key === key);
         const block = chat?.blocks.find((b) => b.id === blockId);
         if (!chat || !block) return;
@@ -296,18 +298,13 @@ export default function AiPanel({ open, settings, request, activeTabId, activeTa
         setRunning(run);
         stickToBottomRef.current = true;
         try {
-            const result = await invoke<{ content: string; reasoningChars?: number; tokensPerSecond?: number; cancelled?: boolean }>("ai_chat", {
-                requestId,
-                modelId: settingsRef.current.aiModel || AI_DEFAULT_MODEL,
-                messages: apiMessages,
-                think: options.think,
-                maxTokens: null,
-            });
+            const result = await sendAiChat(readAiConnection(settingsRef.current), { requestId, messages: apiMessages, think: options.think });
             patchMessage(key, blockId, index, (m) => ({
                 ...m,
                 content: result.content || m.content,
                 reasoningChars: result.reasoningChars ?? m.reasoningChars,
-                tokensPerSecond: result.tokensPerSecond ?? undefined,
+                tokens: (result.inputTokens || 0) + (result.outputTokens || 0) || undefined,
+                truncated: result.truncated || undefined,
                 cancelled: result.cancelled || undefined,
             }), true);
             if (key !== GENERAL_KEY && index === 1 && block.lines?.length && !result.cancelled && autoMemoryRef.current) {
@@ -339,15 +336,13 @@ export default function AiPanel({ open, settings, request, activeTabId, activeTa
         scanRef.current = { requestId, chatKey: key };
         setScanning(key);
         try {
-            const result = await invoke<{ content: string; cancelled?: boolean }>("ai_chat", {
+            const result = await sendAiChat(readAiConnection(settingsRef.current), {
                 requestId,
-                modelId: settingsRef.current.aiModel || AI_DEFAULT_MODEL,
                 messages: [
                     { role: "system", content: AI_MEMORY_SYSTEM },
                     { role: "user", content: aiMemoryExtractPrompt(chat.title, passages, memory.map((m) => m.term), prompt.explainLanguage) },
                 ],
                 think: false,
-                maxTokens: 700,
             });
             if (result.cancelled) return;
             const found = parseAiMemoryItems(result.content || "");
@@ -598,7 +593,7 @@ export default function AiPanel({ open, settings, request, activeTabId, activeTa
     };
 
     const phaseLabel = (phase: Phase, reasoningChars: number) => {
-        if (phase === "loading") return en ? "Loading the model… (the first time takes ~20 s)" : "Загружаю модель… (в первый раз ~20 с)";
+        if (phase === "loading") return en ? "Waiting for an answer…" : "Жду ответ…";
         if (phase === "thinking") return en ? `Thinking… ${reasoningChars ? `(${reasoningChars} chars)` : ""}` : `Думает… ${reasoningChars ? `(${reasoningChars} симв.)` : ""}`;
         return en ? "Writing…" : "Пишет…";
     };
@@ -624,10 +619,11 @@ export default function AiPanel({ open, settings, request, activeTabId, activeTa
                 {message.think && <span className="aip-tag">{en ? "Deep" : "Глубже"}</span>}
                 {message.content ? <Markdown text={message.content} /> : null}
                 {isRunning && <div className="aip-phase"><span className="aip-spinner" />{phaseLabel(running.phase, message.reasoningChars || 0)}</div>}
-                {message.error && <div className="aip-error">{message.error}</div>}
+                {message.error && <div className="aip-error" style={{ whiteSpace: "pre-wrap" }}>{aiErrorText(message.error, en)}</div>}
                 {!isRunning && (
                     <div className="aip-actions">
                         {message.cancelled && <span className="aip-muted">{en ? "Stopped" : "Остановлено"}</span>}
+                        {message.truncated && <span className="aip-muted">{en ? "Cut off: too long" : "Обрезано: слишком длинно"}</span>}
                         {message.content && (
                             <button type="button" onClick={() => navigator.clipboard?.writeText(message.content).catch(() => {})}>{en ? "Copy" : "Копировать"}</button>
                         )}
@@ -641,7 +637,7 @@ export default function AiPanel({ open, settings, request, activeTabId, activeTa
                                 )}
                             </>
                         )}
-                        {message.tokensPerSecond ? <span className="aip-muted">{Math.round(message.tokensPerSecond)} tok/s</span> : null}
+                        {message.tokens ? <span className="aip-muted">{message.tokens.toLocaleString(en ? "en" : "ru")} {en ? "tokens" : "ток."}</span> : null}
                     </div>
                 )}
             </div>

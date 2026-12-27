@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Setsuna"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "atspi",
  "base64 0.22.1",
@@ -41,6 +41,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "text-locator",
  "tokio",
  "tokio-util",
  "ttf-parser",
@@ -7360,6 +7361,13 @@ checksum = "c4790fc369d5a530f4b544b094e31388b9b3a37c0f4652ade4505945f5660d24"
 dependencies = [
  "new_debug_unreachable",
  "utf-8",
+]
+
+[[package]]
+name = "text-locator"
+version = "0.1.0"
+dependencies = [
+ "winapi",
 ]
 
 [[package]]

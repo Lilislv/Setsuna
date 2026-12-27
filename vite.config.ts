@@ -36,6 +36,7 @@ export default defineConfig(async () => ({
         main: "index.html",
         jl: "jl-window.html",
         jlPopup: "jl-popup.html",
+        flowOverlay: "flow-overlay.html",
         lookup: "lookup-window.html",
         captureRegion: "capture-region.html",
       },

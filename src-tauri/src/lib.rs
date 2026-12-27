@@ -7,6 +7,7 @@ mod japanese_tokenizer;
 mod text_stats;
 mod http_client;
 mod tab_lines;
+mod tab_sync_snapshots;
 mod epub_audio;
 mod epub_import;
 mod manga_import;
@@ -1416,6 +1417,10 @@ pub fn run() {
             tab_lines::load_tab_lines,
             tab_lines::prune_tab_lines,
             tab_lines::list_tab_lines,
+            tab_sync_snapshots::save_tab_sync_snapshot,
+            tab_sync_snapshots::list_tab_sync_snapshots,
+            tab_sync_snapshots::load_tab_sync_snapshot,
+            tab_sync_snapshots::delete_tab_sync_snapshot,
             epub_import::import_epub,
             epub_import::epub_store,
             epub_import::epub_prune,

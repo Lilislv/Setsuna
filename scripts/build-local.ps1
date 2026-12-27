@@ -7,7 +7,7 @@ try {
     $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '2'
     node scripts/verify-release.mjs
     if ($LASTEXITCODE -ne 0) { throw 'Version verification failed' }
-    npm run tauri -- build --bundles nsis -- --bin Setsuna
+    npm run tauri -- build --bundles nsis -- --bin setsuna-reader
     if ($LASTEXITCODE -ne 0) { throw 'Local build failed' }
 } finally {
     $env:CARGO_BUILD_JOBS = $previousJobs

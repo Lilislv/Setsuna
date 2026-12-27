@@ -6,10 +6,22 @@ import {
     EMPTY_HARI_STATUS,
     isHariConfigured,
     type HariBinding,
-    type HariDownloadProgress,
     type HariLogEntry,
     type HariStatusSnapshot,
 } from './hariTypes';
+
+const HARI_AUTO_SYNC_KEY = 'setsuna-hari-auto-sync';
+const HARI_STARTUP_CHECK_DELAY_MS = 8_000;
+const HARI_PERIODIC_CHECK_MS = 6 * 60 * 60 * 1000;
+
+export interface HariScriptsUpdatedNotice {
+    scriptCount: number;
+    addedCount: number;
+    updatedCount: number;
+    addedNames: string[];
+    auto: boolean;
+    at: number;
+}
 
 interface UseHariOptions {
     enabled: boolean;
@@ -27,7 +39,23 @@ export function useHari({
     onUpdateTabHari,
 }: UseHariOptions) {
     const [status, setStatus] = useState<HariStatusSnapshot>(EMPTY_HARI_STATUS);
-    const [downloadProgress, setDownloadProgress] = useState<HariDownloadProgress | null>(null);
+    const [autoSyncScripts, setAutoSyncScriptsState] = useState<boolean>(() => {
+        try {
+            return localStorage.getItem(HARI_AUTO_SYNC_KEY) !== '0';
+        } catch {
+            return true;
+        }
+    });
+    const [lastScriptsUpdate, setLastScriptsUpdate] = useState<HariScriptsUpdatedNotice | null>(null);
+
+    const setAutoSyncScripts = useCallback((next: boolean) => {
+        setAutoSyncScriptsState(next);
+        try {
+            localStorage.setItem(HARI_AUTO_SYNC_KEY, next ? '1' : '0');
+        } catch {
+            // Ignore storage errors
+        }
+    }, []);
 
     const onIncomingTextRef = useRef(onIncomingText);
     onIncomingTextRef.current = onIncomingText;
@@ -46,7 +74,7 @@ export function useHari({
         }
     }, [enabled]);
 
-    // Subscribe to backend Hari events
+    // Subscribe to backend Hari events (download progress stays local to HariModal so App.tsx never re-renders during sync)
     useEffect(() => {
         if (!enabled) return;
         let disposed = false;
@@ -75,14 +103,11 @@ export function useHari({
                     logs: [...prev.logs.slice(-119), entry],
                 }));
             }),
-            listen<HariDownloadProgress>('hari://download', (event) => {
+            listen<HariScriptsUpdatedNotice>('hari://scripts-updated', (event) => {
                 if (disposed || !event.payload) return;
                 const p = event.payload;
-                setDownloadProgress(p);
-                if (p.phase === 'done' || p.phase === 'error') {
-                    window.setTimeout(() => {
-                        if (!disposed) setDownloadProgress(null);
-                    }, p.phase === 'done' ? 2200 : 4500);
+                if (p.addedCount > 0 || p.updatedCount > 0 || !p.auto) {
+                    setLastScriptsUpdate(p);
                 }
             }),
         ]).then((fns) => {
@@ -178,38 +203,72 @@ export function useHari({
         return true;
     }, [activeTab]);
 
-    const setAgentDir = useCallback(async (dir: string | null) => {
-        const snap = await invoke<HariStatusSnapshot>('hari_set_agent_dir', { dir });
-        setStatus(snap);
-        return snap;
-    }, []);
-
-    const installEngine = useCallback(async () => {
-        const snap = await invoke<HariStatusSnapshot>('hari_install_engine');
-        setStatus(snap);
-        return snap;
-    }, []);
-
     const updateScripts = useCallback(async () => {
-        const res = await invoke<{ scriptCount: number; status: HariStatusSnapshot }>('hari_update_scripts');
+        const res = await invoke<{
+            scriptCount: number;
+            addedCount?: number;
+            updatedCount?: number;
+            addedNames?: string[];
+            status: HariStatusSnapshot;
+            warning?: string | null;
+        }>('hari_update_scripts');
         if (res?.status) setStatus(res.status);
         return res;
     }, []);
+
+    const checkScriptsUpdate = useCallback(async (forceCheck = false) => {
+        if (!enabled) return null;
+        try {
+            const res = await invoke<{
+                checked: boolean;
+                updated: boolean;
+                scriptCount?: number;
+                addedCount?: number;
+                updatedCount?: number;
+                addedNames?: string[];
+                status?: HariStatusSnapshot;
+                reason?: string;
+            }>('hari_check_scripts_update', { forceCheck });
+            if (res?.status) setStatus(res.status);
+            return res;
+        } catch {
+            return null;
+        }
+    }, [enabled]);
+
+    // Lightweight background auto-sync for new Hari scripts (on startup + every 6h; Rust enforces 30m ETag cooldown)
+    useEffect(() => {
+        if (!enabled || !autoSyncScripts) return;
+        const startupTimer = window.setTimeout(() => {
+            void checkScriptsUpdate(false);
+        }, HARI_STARTUP_CHECK_DELAY_MS);
+        const interval = window.setInterval(() => {
+            void checkScriptsUpdate(false);
+        }, HARI_PERIODIC_CHECK_MS);
+        return () => {
+            window.clearTimeout(startupTimer);
+            window.clearInterval(interval);
+        };
+    }, [enabled, autoSyncScripts, checkScriptsUpdate]);
 
     const clearLogs = useCallback(async () => {
         const snap = await invoke<HariStatusSnapshot>('hari_clear_logs');
         setStatus(snap);
     }, []);
 
+    const dismissScriptsUpdate = useCallback(() => setLastScriptsUpdate(null), []);
+
     return {
         status,
-        downloadProgress,
+        autoSyncScripts,
+        setAutoSyncScripts,
+        lastScriptsUpdate,
+        dismissScriptsUpdate,
         refreshStatus,
         saveTabHari,
         toggleActiveTabHari,
-        setAgentDir,
-        installEngine,
         updateScripts,
+        checkScriptsUpdate,
         clearLogs,
     };
 }

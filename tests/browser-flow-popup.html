@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Setsuna Flow lookup harness</title>
+<style>html, body { background: #2b3a4a; }</style>
+<script>
+// Browser-only harness for the Flow window (src/jl-popup.tsx): a minimal
+// stand-in for the Tauri bridge. Commands resolve to window.__mockInvoke[cmd];
+// window.__invokeLog keeps [cmd, args]. window.__emit(event, payload) fires
+// a Tauri event at the page.
+(function () {
+    let nextId = 1;
+    const listeners = {};
+    window.__mockInvoke = {
+        take_smart_screenshot: "data:image/jpeg;base64,AAAA",
+        get_jl_lookup_payload: { word: "単語", sentence: "新しい単語を読む。", entries: [{ term: "単語", reading: "たんご", dict_name: "JMdict", definitions: ["word"], tags: "", score: 1, sequence: 1 }] },
+    };
+    window.__invokeLog = [];
+    window.__emit = (event, payload) => (listeners[event] || []).forEach((id) => window[`_${id}`]?.({ event, payload, id: 0 }));
+    window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "jl_lookup" }, currentWebview: { label: "jl_lookup", windowLabel: "jl_lookup" } },
+        transformCallback(cb, once) {
+            const id = nextId++;
+            window[`_${id}`] = (...args) => { if (once) delete window[`_${id}`]; return cb && cb(...args); };
+            return id;
+        },
+        unregisterCallback(id) { delete window[`_${id}`]; },
+        convertFileSrc(path) { return path; },
+        async invoke(cmd, args) {
+            window.__invokeLog.push([cmd, args]);
+            if (cmd === "plugin:event|listen") {
+                (listeners[args.event] = listeners[args.event] || []).push(args.handler);
+                return nextId++;
+            }
+            if (cmd.startsWith("plugin:")) return null;
+            const mock = window.__mockInvoke[cmd];
+            if (typeof mock === "function") return mock(args);
+            return mock === undefined ? null : mock;
+        },
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+})();
+</script>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="/src/jl-popup.tsx"></script>
+</body>
+</html>

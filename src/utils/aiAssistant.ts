@@ -1,8 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-// Local AI explanations (desktop). See src-tauri/src/ai_assistant.rs.
-
-export const AI_DEFAULT_MODEL = "gemma-4-e4b";
+// AI explanations through the user's own API key (desktop). See src-tauri/src/ai_assistant.rs.
 
 export type AiExplainLanguage = "ru" | "uk" | "ja" | "en";
 export type AiSourceLanguage = "auto" | "ja" | "en";
@@ -17,35 +15,91 @@ export type AiPromptSettings = {
     customPrompt: string;
 };
 
-export type AiModelStatus = {
-    id: string;
-    name: string;
-    sizeBytes: number;
-    installed: boolean;
-    partialBytes: number;
+export type AiProviderId = "openrouter" | "openai" | "deepseek" | "anthropic" | "custom";
+
+/** Provider names and starting models; the addresses are fixed in ai_assistant.rs. */
+export const AI_PROVIDERS: Array<{ id: AiProviderId; name: string; defaultModel: string; keysUrl?: string }> = [
+    { id: "openrouter", name: "OpenRouter", defaultModel: "deepseek/deepseek-v4.1-flash", keysUrl: "https://openrouter.ai/settings/keys" },
+    { id: "deepseek", name: "DeepSeek", defaultModel: "deepseek-flash", keysUrl: "https://platform.deepseek.com/api_keys" },
+    { id: "openai", name: "OpenAI", defaultModel: "gpt-6-luna", keysUrl: "https://platform.openai.com/api-keys" },
+    { id: "anthropic", name: "Claude (Anthropic)", defaultModel: "claude-haiku-5-5", keysUrl: "https://platform.claude.com/keys/api-keys" },
+    { id: "custom", name: "", defaultModel: "" },
+];
+
+export type AiConnection = { provider: AiProviderId; baseUrl: string; model: string };
+
+/** The chosen provider, address and model. Each provider remembers its own model. */
+export const readAiConnection = (settings: Record<string, any>): AiConnection => {
+    const provider = AI_PROVIDERS.find((item) => item.id === settings.aiProvider) || AI_PROVIDERS[0];
+    const saved = settings.aiModels?.[provider.id];
+    return {
+        provider: provider.id,
+        baseUrl: provider.id === "custom" && typeof settings.aiBaseUrl === "string" ? settings.aiBaseUrl.trim() : "",
+        model: (typeof saved === "string" && saved.trim()) || provider.defaultModel,
+    };
 };
 
 export type AiStatus = {
-    supported: boolean;
-    runtimeInstalled: boolean;
-    models: AiModelStatus[];
-    running: string | null;
-    downloading: boolean;
-    modelsDir: string;
-    defaultModelsDir: string;
+    /** Which providers have a saved key. The keys themselves never leave Rust. */
+    keys: Partial<Record<AiProviderId, boolean>>;
+    keyError?: string | null;
+    /** What the removed local model still takes on the disk. */
+    localBytes: number;
 };
 
-export type AiDownloadEvent = {
-    stage: "runtime" | "model" | "verify" | "extract" | "move" | "moved" | "done" | "cancelled" | "error";
-    received: number;
-    total: number;
-    error?: string | null;
+export type AiModelInfo = { id: string; name?: string | null; inputPrice?: number | null; outputPrice?: number | null };
+
+export const fetchAiStatus = () => invoke<AiStatus>("ai_status");
+export const fetchAiModels = ({ provider, baseUrl }: AiConnection) => invoke<AiModelInfo[]>("ai_list_models", { provider, baseUrl });
+
+/** A custom server may work without a key; everyone else needs one. */
+export const aiConnectionReady = (status: AiStatus | null, connection: AiConnection) =>
+    Boolean(status && connection.model && (connection.provider === "custom" ? connection.baseUrl : status.keys[connection.provider]));
+
+export type AiChatResult = {
+    content: string;
+    reasoningChars?: number;
+    truncated?: boolean;
+    inputTokens?: number | null;
+    outputTokens?: number | null;
+    cancelled?: boolean;
 };
 
-export type AiExplainRequest = {
-    tabId: number | string | null;
-    tabName: string;
-    lines: string[];
+export const sendAiChat = (
+    connection: AiConnection,
+    request: { requestId: string; messages: Array<{ role: string; content: string }>; think: boolean },
+) => invoke<AiChatResult>("ai_chat", { ...connection, ...request });
+
+const AI_ERRORS: Record<string, [ru: string, en: string]> = {
+    no_key: ["Не добавлен ключ API. Добавь его в Настройках → ИИ-объяснения.", "No API key yet. Add it in Settings → AI explanations."],
+    no_model: ["Не выбрана модель. Укажи её в Настройках → ИИ-объяснения.", "No model selected. Set it in Settings → AI explanations."],
+    no_url: ["Не указан адрес сервера.", "The server address is missing."],
+    bad_url: ["Адрес сервера не подходит. Нужен адрес вида https://example.com/v1.", "This server address doesn't work. It should look like https://example.com/v1."],
+    insecure_url: ["Адрес должен начинаться с https://. Обычный http:// подходит только для своего компьютера и локальной сети.", "The address must start with https://. Plain http:// only works for your own computer and local network."],
+    bad_key: ["В ключе есть лишние символы. Скопируй его ещё раз.", "The key contains unexpected characters. Copy it again."],
+    keyring: ["Не получилось открыть системное хранилище ключей.", "The system credential store is unavailable."],
+    auth: ["Провайдер не принял ключ. Проверь, что он скопирован целиком и не отозван.", "The provider rejected the key. Check that it is complete and still active."],
+    billing: ["На счёте у провайдера закончились деньги или достигнут лимит расходов.", "Your provider account is out of credit or has reached its spending limit."],
+    forbidden: ["Провайдер отказал в доступе. Возможно, он не работает в твоей стране или у ключа нет прав на эту модель.", "The provider denied access. It may not serve your country, or the key can't use this model."],
+    not_found: ["Такой модели или адреса у провайдера нет. Выбери другую модель в настройках.", "The provider has no such model or address. Choose another model in Settings."],
+    rate: ["Слишком много запросов. Подожди немного и повтори.", "Too many requests. Wait a little and retry."],
+    timeout: ["Провайдер слишком долго не отвечает. Попробуй ещё раз.", "The provider took too long to answer. Try again."],
+    server: ["У провайдера сейчас сбой или перегрузка. Попробуй позже.", "The provider is down or overloaded. Try again later."],
+    network: ["Нет связи с провайдером. Проверь интернет или VPN.", "Can't reach the provider. Check your internet connection or VPN."],
+    refusal: ["Модель отказалась отвечать на этот текст. Попробуй другую модель.", "The model declined to answer this text. Try another model."],
+    too_long: ["Модель потратила весь лимит на размышления и не успела ответить. Попробуй без «Думать глубже».", "The model used its whole limit on thinking. Try without “Think deeper”."],
+    empty: ["Модель вернула пустой ответ. Попробуй ещё раз.", "The model returned an empty answer. Try again."],
+    other: ["Запрос не удался.", "The request failed."],
+};
+
+/** Turns `"<kind>|<detail>"` from Rust into a readable message; other text stays as it is. */
+export const aiErrorText = (error: unknown, en: boolean) => {
+    const raw = String(error);
+    const split = raw.indexOf("|");
+    const known = split > 0 ? AI_ERRORS[raw.slice(0, split)] : undefined;
+    if (!known) return raw;
+    const detail = raw.slice(split + 1).trim();
+    return `${known[en ? 1 : 0]}${detail ? `\n${detail}` : ""}`;
 };
 
 export const formatBytes = (bytes: number) => {
@@ -54,10 +108,11 @@ export const formatBytes = (bytes: number) => {
     return `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 };
 
-export const fetchAiStatus = () => invoke<AiStatus>("ai_status");
-
-export const aiModelReady = (status: AiStatus | null, modelId: string) =>
-    Boolean(status?.runtimeInstalled && status.models.some((model) => model.id === modelId && model.installed));
+export type AiExplainRequest = {
+    tabId: number | string | null;
+    tabName: string;
+    lines: string[];
+};
 
 /** Reads the prompt options from settings (older builds stored only `aiLanguage`). */
 export const readAiPromptSettings = (settings: Record<string, any>): AiPromptSettings => {

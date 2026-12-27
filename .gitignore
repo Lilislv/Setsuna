@@ -5,6 +5,8 @@ build/
 
 # tauri
 src-tauri/target/
+src-tauri/hari-engine/target/
+src-tauri/hari-engine/.devkit/
 target/
 
 # базы

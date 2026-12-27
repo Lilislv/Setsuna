@@ -130,3 +130,62 @@ test("host leaving marks the viewer offline; a new hello brings it back", () => 
     assert.equal(states.at(-1), "live");
     room.close();
 });
+
+test("co-op grammar board syncs snapshot on join and relays viewer notes signed with author", async () => {
+    const initialNote = {
+        id: "n-host",
+        title: "〜わけにはいかない",
+        body: "нельзя",
+        kind: "grammar",
+        authorName: "Seri",
+        authorColor: "#4fa6ff",
+        createdAt: 1000,
+        updatedAt: 1000,
+    };
+    const upserted = [];
+    const deleted = [];
+    const host = new HostRoom("ABC-123", {
+        snapshot: () => ({ title: "VN", lines: ["一"], boardNotes: [initialNote] }),
+        originUid: "tab-1",
+        profile,
+        timerRunning: false,
+        shareScreenshots: false,
+        locked: false,
+        onState: () => {},
+        onViewers: () => {},
+        onBoardUpsert: (n) => upserted.push(n),
+        onBoardDelete: (id) => deleted.push(id),
+    });
+    const raw = rooms[rooms.length - 1];
+    raw.action.onMessage({ t: "hello-req" }, { peerId: "guest-1" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const snapMsg = raw.sent.find((s) => s.target === "guest-1" && s.message.t === "board-snapshot");
+    assert.ok(snapMsg, "joining viewer receives board-snapshot");
+    assert.equal(snapMsg.message.notes.length, 1);
+    assert.equal(snapMsg.message.notes[0].authorName, "Seri");
+
+    // Viewer adds a grammar note -> host persists & broadcasts it to everyone
+    const viewerNote = {
+        id: "n-guest",
+        title: "〜つつある",
+        body: "постепенно",
+        kind: "grammar",
+        authorName: "Friend",
+        authorColor: "#3ecf8e",
+        createdAt: 2000,
+        updatedAt: 2000,
+    };
+    raw.action.onMessage({ t: "board-upsert", note: viewerNote }, { peerId: "guest-1" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(upserted.length, 1);
+    assert.equal(upserted[0].authorName, "Friend");
+    assert.ok(raw.sent.some((s) => !s.target && s.message.t === "board-upsert" && s.message.note.id === "n-guest"));
+
+    // Viewer deletes a note -> host deletes & broadcasts
+    raw.action.onMessage({ t: "board-delete", id: "n-guest" }, { peerId: "guest-1" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(deleted, ["n-guest"]);
+    assert.ok(raw.sent.some((s) => !s.target && s.message.t === "board-delete" && s.message.id === "n-guest"));
+
+    host.close();
+});

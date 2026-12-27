@@ -80,9 +80,15 @@ jobs:
         env:
           VITE_GOOGLE_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_CLIENT_SECRET }}
         run: |
-          node --test tests/feedback-audio.test.mjs tests/hover-scan.test.mjs tests/runtime-memory.test.mjs tests/gdrive.test.mjs
+          node --test tests/feedback-audio.test.mjs tests/hover-scan.test.mjs tests/runtime-memory.test.mjs tests/gdrive.test.mjs tests/tab-sync.test.mjs
           npm run build
           node scripts/verify-public-build.mjs
+
+      - name: Build native Hari engine
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: node scripts/build-hari-engine.mjs
 
       - name: Build signed Tauri release
         uses: tauri-apps/tauri-action@v0
@@ -145,6 +151,7 @@ jobs:
             libwayland-dev \
             libdrm-dev \
             liblzma-dev \
+            xz-utils \
             clang \
             libclang-dev \
             patchelf \
@@ -168,6 +175,11 @@ jobs:
         run: |
           test -n "$VITE_GOOGLE_CLIENT_ID" || { echo "VITE_GOOGLE_CLIENT_ID is required for release builds"; exit 1; }
           test -n "$VITE_GOOGLE_CLIENT_SECRET" || { echo "VITE_GOOGLE_CLIENT_SECRET is required for release builds"; exit 1; }
+
+      - name: Build native Hari engine
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: node scripts/build-hari-engine.mjs
 
       - name: Build signed Tauri release
         uses: tauri-apps/tauri-action@v0

@@ -732,7 +732,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    max-width: min(620px, calc(100vw - 300px));
+    max-width: min(960px, calc(100vw - 48px));
     height: 42px;
     padding: 0 5px;
     border: 1px solid var(--line);
@@ -778,12 +778,14 @@
 .reader-island button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 .reader-island-tab {
+    flex: 0 1 auto;
     min-width: 0;
-    padding: 0 14px 0 12px;
+    padding: 0 12px;
 }
 
 .reader-island-name {
     min-width: 0;
+    max-width: 280px;
     overflow: hidden;
     font-weight: 600;
     text-overflow: ellipsis;
@@ -908,17 +910,19 @@
 
 /* Flow on/off: a pill that lights up while the Flow window is open. */
 .reader-island-flow {
+    flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
     gap: 6px;
     height: 32px;
-    padding: 0 12px 0 10px;
+    padding: 0 11px 0 9px;
     border: 0;
     border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
     font: inherit;
     font-size: 13px;
+    white-space: nowrap;
     cursor: pointer;
     transition: background-color 160ms ease, color 160ms ease, scale var(--dur-press) var(--ease-spring);
 }
@@ -928,9 +932,26 @@
 .reader-island-flow:active { scale: 0.94; }
 .reader-island-flow.is-active { background: var(--accent-soft); color: var(--accent-blue); }
 
-@media (max-width: 760px) {
-    .reader-island { max-width: calc(100vw - 32px); }
+.reader-island-pin {
+    width: 32px;
+    padding: 0 !important;
+    justify-content: center;
+}
+.reader-island-pin svg {
+    transform: rotate(35deg);
+    transition: transform 180ms ease;
+}
+.reader-island-pin.is-active svg {
+    transform: rotate(0deg);
+}
+
+@media (max-width: 900px) {
     .reader-island-meta { display: none; }
+}
+
+@media (max-width: 760px) {
+    .reader-island { max-width: calc(100vw - 24px); }
+    .reader-island-name { max-width: 160px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -5,6 +5,7 @@
   "windows": [
     "main",
     "jl_mode",
+    "flow_overlay",
     "lookup_*"
   ],
   "permissions": [

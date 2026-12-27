@@ -54,7 +54,7 @@ Keep new features **isolated in their own folders/modules** so parallel work rar
 | --- | --- |
 | EPUB / TXT / HTMLZ reader | `src/features/epub/*`, `src-tauri/src/epub_import.rs`, `tests/epub-model.test.mjs`, Android EPUB hooks in `MobileFileBridge.kt` / `MainActivity.kt` |
 | Shared reading (P2P / Trystero) | `src/utils/sharedReading.ts`, `src/utils/useSharedReading.ts`, `src/components/SharedReadingDialog.*` |
-| Local AI assistant (Gemma / llama.cpp) | `src-tauri/src/ai_assistant.rs`, `src/utils/aiAssistant.ts`, `src/components/AiPanel.*`, `src/components/Settings/SettingsAI.tsx` |
+| AI assistant (user's own API key) | `src-tauri/src/ai_assistant.rs`, `src/utils/aiAssistant.ts`, `src/components/AiPanel.*`, `src/components/Settings/SettingsAI.tsx` |
 | Dictionary sharing (Google Drive) | `src-tauri/src/dictionary_share.rs`, `src/components/Settings/DictionaryShare.*` |
 | Anki templates & deck picker | `src/utils/anki.ts`, `src/utils/ankiCardTemplate.ts`, `src/components/DeckPicker.*`, `src/utils/captureRequest.ts` |
 

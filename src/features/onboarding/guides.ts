@@ -33,7 +33,7 @@ const MODE_GUIDES: Record<OnboardingMode, Record<Lang, ModeGuide>> = {
             points: [
                 "Запусти игру и программу-хукер (Agent, Textractor или LunaTranslator) и подключи её как источник текста. Новые строки появятся здесь сами.",
                 "Зажми Shift и наведи курсор на слово: откроется словарь. Из него слово добавляется в Anki одной кнопкой.",
-                "Flow откроет прозрачное окно поверх игры, чтобы не переключаться между окнами.",
+                "Flow работает в двух видах: прозрачное окно поверх игры или бесшовный режим прямо поверх текста в игре с игровым оверлеем (Shift+Tab).",
             ],
         },
         en: {
@@ -42,7 +42,7 @@ const MODE_GUIDES: Record<OnboardingMode, Record<Lang, ModeGuide>> = {
             points: [
                 "Start the game and a hooker program (Agent, Textractor or LunaTranslator) and connect it as a text source. New lines appear here on their own.",
                 "Hold Shift and point at a word to open the dictionary. One button adds the word to Anki.",
-                "Flow opens a see-through window over the game, so you don't have to switch windows.",
+                "Flow works in two ways: a see-through window over the game, or seamless invisible mode right over the game's own text with an in-game overlay (Shift+Tab).",
             ],
         },
     },
@@ -105,8 +105,8 @@ const TEXTHOOKER_TIPS: Record<Lang, CoachStep[]> = {
         {
             id: "texthooker.flow",
             target: '[data-coach="flow"]',
-            title: "Flow: окно поверх игры",
-            body: "Прозрачное окно, которое висит над игрой. В нём видны новые строки и словарь, и не нужно сворачивать игру.",
+            title: "Flow: окно и игровой оверлей",
+            body: "Запускает плавающее окно поверх игры или бесшовный режим прямо на тексте самой игры. В бесшовном режиме Shift+Tab (бинд настраивается общий и отдельно для каждого окна) открывает лёгкий игровой оверлей с таймером, историей, ИИ, доской и колодой Anki.",
         },
         {
             id: "texthooker.ai",
@@ -150,8 +150,8 @@ const TEXTHOOKER_TIPS: Record<Lang, CoachStep[]> = {
         {
             id: "texthooker.flow",
             target: '[data-coach="flow"]',
-            title: "Flow: a window over the game",
-            body: "A see-through window that stays on top of the game. New lines and the dictionary show up in it, so you don't have to minimise the game.",
+            title: "Flow: window & in-game overlay",
+            body: "Opens a floating window over the game or seamless invisible mode right on the game's own text. In seamless mode, Shift+Tab (customisable globally or per game window) opens a light in-game overlay with timer, backlog lookup, AI, board and Anki deck.",
         },
         {
             id: "texthooker.ai",

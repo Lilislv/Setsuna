@@ -86,6 +86,18 @@ export default function SettingsAudio({ settings, updateSetting }: {
                 <option value="local">{english ? 'Local database only (offline)' : 'Только локальная база (без интернета)'}</option>
             </select>
             <p>{descriptions[mode]}</p>
+            <label className="checkbox-label audio-settings-check">
+                <input
+                    type="checkbox"
+                    checked={settings.ankiWarnMissingAudio ?? true}
+                    onChange={(event) => updateSetting('ankiWarnMissingAudio', event.target.checked)}
+                />
+                <span>
+                    {english
+                        ? 'Warn when audio is missing for a new Anki card'
+                        : 'Предупреждать, если озвучка не добавилась в карточку'}
+                </span>
+            </label>
         </div>
         {usesLocal && <div className="audio-settings-section audio-database">
             <div className="audio-settings-row"><h4>{english ? 'Local audio file' : 'Файл локальной озвучки'}</h4>

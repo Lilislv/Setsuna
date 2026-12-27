@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Match frida-core.lib's Multi-threaded (/MT) static CRT configuration.
+rustflags = ["-C", "target-feature=+crt-static"]

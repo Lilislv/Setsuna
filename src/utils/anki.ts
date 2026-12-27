@@ -702,6 +702,7 @@ export const addNote = async (settings: any, noteData: any) => {
         },
     };
 
+    const warnMissingAudio = settings.ankiWarnMissingAudio !== false;
     const safeWord = String(rawWord || "clip").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 48);
     if (!noteData.audioPath && settings.ankiFieldAudio && settings.ankiFieldAudio !== 'none') {
         try {
@@ -716,10 +717,14 @@ export const addNote = async (settings: any, noteData: any) => {
             else if (onlineClip) localAudio = onlineClip;
             else if (audio.kind === 'online') {
                 noteData = { ...noteData, audioUrl: undefined };
-                audioWarning = settings.appLanguage === 'en' ? 'Card added without audio: JapanesePod101 has no recording for this word or could not be reached.' : 'Карточка добавлена без озвучки: у JapanesePod101 нет записи этого слова или сайт недоступен.';
+                if (warnMissingAudio) {
+                    audioWarning = settings.appLanguage === 'en' ? 'Card added without audio: JapanesePod101 has no recording for this word or could not be reached.' : 'Карточка добавлена без озвучки: у JapanesePod101 нет записи этого слова или сайт недоступен.';
+                }
             } else {
                 noteData = { ...noteData, audioUrl: undefined };
-                audioWarning = settings.appLanguage === 'en' ? 'Card added without audio: no recording found in the selected sources.' : 'Карточка добавлена без озвучки: в выбранных источниках запись не найдена.';
+                if (warnMissingAudio) {
+                    audioWarning = settings.appLanguage === 'en' ? 'Card added without audio: no recording found in the selected sources.' : 'Карточка добавлена без озвучки: в выбранных источниках запись не найдена.';
+                }
             }
         } catch (error: any) { return { error: error?.message || String(error) }; }
     }
@@ -857,7 +862,9 @@ export const addNote = async (settings: any, noteData: any) => {
                 wordStatusCache.clear();
                 return {
                     result,
-                    warning: `Audio was skipped because AnkiConnect could not download it: ${audioError}`,
+                    warning: warnMissingAudio
+                        ? `Audio was skipped because AnkiConnect could not download it: ${audioError}`
+                        : undefined,
                 };
             } catch (retryError: any) {
                 return { error: retryError.message || String(retryError) };
