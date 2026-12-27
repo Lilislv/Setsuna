@@ -13,6 +13,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "fontdb",
+ "gtk",
  "image 0.25.10",
  "jni",
  "keyring",

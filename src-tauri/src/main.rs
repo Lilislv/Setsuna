@@ -94,6 +94,8 @@ mod global_lookup;
 mod clipboard_watch;
 #[cfg(target_os = "linux")]
 mod hover_lookup;
+#[cfg(target_os = "linux")]
+mod linux_titlebar;
 mod japanese_tokenizer;
 mod text_stats;
 mod http_client;
@@ -6743,6 +6745,8 @@ fn main() {
 
             if let Some(main_win) = app.get_webview_window("main") {
                 sanitize_main_window_size(&main_win);
+                #[cfg(target_os = "linux")]
+                linux_titlebar::make_buttons_clickable(&main_win);
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if cfg!(debug_assertions) {
                     if let Some(icon) = app_icon(app) {

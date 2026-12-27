@@ -80,6 +80,8 @@ atspi = { version = "0.30", default-features = false, features = [
     "proxies",
 ] }
 zbus = "5"
+# Title bar fix for Wayland (linux_titlebar.rs); the version Tauri itself uses.
+gtk = "0.18"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
